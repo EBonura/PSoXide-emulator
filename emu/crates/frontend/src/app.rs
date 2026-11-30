@@ -1517,7 +1517,7 @@ impl AppState {
     /// 2. `settings.paths.sdk_examples` (or auto-detected
     ///    `build/examples/mipsel-sony-psx/release/` under the repo
     ///    root) -- `.cue` homebrew discs built by `make examples`.
-    /// 3. Auto-detected `editor/projects/` under the repo root --
+    /// 3. Auto-detected `projects/` under the repo root --
     ///    project-baked disc images surfaced in the Projects category.
     ///
     /// Either can be missing without erroring. If neither yields
@@ -1706,7 +1706,7 @@ impl AppState {
     fn resolve_editor_projects_dir(&self) -> Option<PathBuf> {
         let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         let repo_root = manifest.parent()?.parent()?.parent()?;
-        Some(repo_root.join("editor/projects"))
+        Some(repo_root.join("projects"))
     }
 
     /// Build menu rows from the scanned library. CUEs supply disc titles,

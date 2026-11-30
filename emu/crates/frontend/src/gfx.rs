@@ -258,11 +258,14 @@ impl Graphics {
 
     /// Ask for the next rendered frame to be captured (the whole window,
     /// exactly what egui painted). Collect it with [`Self::take_captured_frame`].
+    /// Only the live MCP server asks.
+    #[cfg_attr(not(feature = "mcp"), allow(dead_code))]
     pub fn request_frame_capture(&mut self) {
         self.capture_next = true;
     }
 
     /// The frame captured after [`Self::request_frame_capture`], once.
+    #[cfg_attr(not(feature = "mcp"), allow(dead_code))]
     pub fn take_captured_frame(&mut self) -> Option<CapturedFrame> {
         self.captured_frame.take()
     }
@@ -681,6 +684,7 @@ impl Graphics {
 }
 
 /// A window frame read back for the live control server.
+#[cfg_attr(not(feature = "mcp"), allow(dead_code))]
 pub struct CapturedFrame {
     pub rgba: Vec<u8>,
     pub width: u32,

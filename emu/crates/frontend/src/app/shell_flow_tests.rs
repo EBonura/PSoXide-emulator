@@ -154,6 +154,13 @@ impl Rig {
                 router,
                 egui::TextureId::default(),
                 game,
+                // The editor is compiled in when this crate is built inside
+                // the editor repository; these flows never enter it.
+                #[cfg(feature = "editor")]
+                psxed_ui::EditorViewport3dPresentation::edit(
+                    egui::TextureId::default(),
+                    Vec::new(),
+                ),
                 egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
                 0.1,
             );
