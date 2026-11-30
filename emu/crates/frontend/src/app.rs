@@ -3198,6 +3198,9 @@ impl AppState {
         view: Option<EditorWorkspaceView>,
         resource_selector: Option<&str>,
     ) -> Result<(), String> {
+        // Nothing was asked for by name: the session starts on the project
+        // screen, where every project shows a picture of its level.
+        let choose_project = project_dir.is_none() && view.is_none() && resource_selector.is_none();
         if let Some(project_dir) = project_dir {
             let project_dir = if project_dir.is_absolute() {
                 project_dir
@@ -3255,6 +3258,9 @@ impl AppState {
             }
         }
 
+        if choose_project {
+            self.editor.open_project_screen();
+        }
         self.open_editor_workspace();
         self.menu.open = false;
         self.status_message_set("Editor opened from deterministic startup flags");
