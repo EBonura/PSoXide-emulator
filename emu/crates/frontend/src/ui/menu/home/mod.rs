@@ -14,6 +14,7 @@ mod motion;
 mod pages;
 pub(crate) mod quick;
 mod scene;
+mod search;
 mod slots;
 pub(crate) mod tokens;
 
@@ -28,6 +29,7 @@ use scene::{fade, CoverKind, CYAN};
 
 pub(crate) use controls::Command as DeviceCommand;
 pub(crate) use covers::CoverState;
+pub(crate) use search::SearchKey;
 
 /// Seconds of countdown before the demo disc starts on a first visit.
 const COUNTDOWN_SECS: f32 = 3.0;
@@ -198,6 +200,14 @@ enum Click {
     /// A control of the Controls page.
     Ctl(controls::Item),
     Dismiss,
+    /// The search box or its hint: open it for typing.
+    Search,
+    /// The search box's clear button.
+    SearchClear,
+    /// A key of the on-screen keyboard: row, then key along the row.
+    SearchKey(usize, usize),
+    /// The on-screen keyboard's panel between its keys: does nothing.
+    SearchPanel,
 }
 
 pub(crate) struct HomeState {
@@ -333,6 +343,14 @@ pub(crate) struct HomeState {
     /// A control being pressed: where it is and how far the press feedback has risen.
     press_rect: Option<Rect>,
     press_t: f32,
+    /// The shelf's search box and what it filters.
+    search: search::Search,
+    /// Where the desktop tab row ends (the search box sits after it).
+    nav_end: f32,
+    /// The pad's focus on the tab row is on the search box.
+    nav_on_search: bool,
+    /// Where the search box was drawn this frame.
+    search_bar: Option<Rect>,
 }
 
 /// The animation of one case: how focused it is (a spring, so it settles with
@@ -531,6 +549,10 @@ impl HomeState {
             pager_probe: [0.0; 3],
             press_rect: None,
             press_t: 0.0,
+            search: search::Search::default(),
+            nav_end: 0.0,
+            nav_on_search: false,
+            search_bar: None,
         }
     }
 
@@ -908,6 +930,10 @@ impl MenuState {
                     }
                     Click::Ctl(item) => item.probe_name(),
                     Click::Dismiss => "dismiss".into(),
+                    Click::Search => "search".into(),
+                    Click::SearchClear => "search-clear".into(),
+                    Click::SearchKey(r, c) => format!("search-key:{r},{c}"),
+                    Click::SearchPanel => "search-panel".into(),
                 };
                 format!(
                     "[\"{}\",{:.0},{:.0},{:.0},{:.0}]",
@@ -949,7 +975,7 @@ impl MenuState {
             _ => -1.0,
         };
         format!(
-            "{{\"page\":\"{}\",\"zone\":\"{}\",\"countdown\":\"{}\",\"left\":{:.2},\"case\":{},\"nav\":{},\"started\":{},\"in_game\":{},\"launch\":{:.2},\"cover\":{:.2},\"nav_items\":{},\"first_visit\":{},\"covers\":{},\"calm\":{},\"compact\":{},\"nav_hl\":{:.3},\"nav_vis\":{:.2},\"page_age\":{:.2},\"keyboard\":{},\"framed\":{},\"press\":{:.2},\"controls\":{},\"list\":[{:.1},{:.1},{:.1},{:.1},{}],\"grid\":[{:.1},{:.1},{:.1},{:.1}],\"contents\":{},\"explainer\":{},\"welcome\":{},\"welcome_pos\":{:.3},\"welcome_drag\":{},\"welcome_vel\":{:.0},\"welcome_rows\":[{:.1},{:.1},{:.1}],\"cases\":[{}],\"hits\":[{}]}}",
+            "{{\"page\":\"{}\",\"zone\":\"{}\",\"countdown\":\"{}\",\"left\":{:.2},\"case\":{},\"nav\":{},\"started\":{},\"in_game\":{},\"launch\":{:.2},\"cover\":{:.2},\"nav_items\":{},\"first_visit\":{},\"covers\":{},\"calm\":{},\"compact\":{},\"nav_hl\":{:.3},\"nav_vis\":{:.2},\"page_age\":{:.2},\"keyboard\":{},\"framed\":{},\"press\":{:.2},\"controls\":{},\"list\":[{:.1},{:.1},{:.1},{:.1},{}],\"grid\":[{:.1},{:.1},{:.1},{:.1}],\"contents\":{},\"explainer\":{},\"welcome\":{},\"welcome_pos\":{:.3},\"welcome_drag\":{},\"welcome_vel\":{:.0},\"welcome_rows\":[{:.1},{:.1},{:.1}],\"search\":\"{}\",\"search_editing\":{},\"cases\":[{}],\"hits\":[{}]}}",
             h.page.name(),
             if h.zone == Zone::Nav { "nav" } else { "body" },
             self.home_probe().1,
@@ -993,6 +1019,8 @@ impl MenuState {
             h.pager_probe[0],
             h.pager_probe[1],
             h.pager_probe[2],
+            escape(&h.search.query),
+            h.search.editing,
             cases.join(","),
             hits.join(",")
         )
@@ -1054,6 +1082,25 @@ impl MenuState {
         }
     }
 
+    /// Put the search box in a given state, for headless previews.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub fn home_preview_search(&mut self, query: &str, strip: Option<(usize, usize)>, done: bool) {
+        let Some(mut h) = self.home.take() else {
+            return;
+        };
+        h.begin_search(self, strip.is_some());
+        for c in query.chars() {
+            h.search_key(self, SearchKey::Type(c));
+        }
+        if let Some(i) = strip {
+            h.search_preview_cursor(i.0, i.1);
+        }
+        if done {
+            h.search_done();
+        }
+        self.home = Some(h);
+    }
+
     /// Show a section of the shell by name; false when it does not exist.
     pub fn home_goto(&mut self, page: &str) -> bool {
         if self.home.is_none() {
@@ -1069,6 +1116,11 @@ impl MenuState {
         let mut shell = self.home.take().expect("home");
         // Asked for by name: this is where the shell opens, not the top.
         shell.closed = false;
+        // A launch sequence the game ran under is over: the page asked for is what shows, not the
+        // spinning disc the sequence holds until the shell reopens.
+        shell.launch = None;
+        shell.launch_sent = false;
+        shell.launch_done = false;
         shell.open_nav(self, item);
         self.home = Some(shell);
         true
@@ -1112,10 +1164,82 @@ impl MenuState {
     /// shell from there).
     pub fn home_blocks_ps_button(&self) -> bool {
         self.open
+            && self.home.as_ref().is_some_and(|h| {
+                !h.started || h.page != Page::Home || h.search.active() || h.search.editing
+            })
+    }
+
+    /// The home shelf's search box has the keyboard: the window hands it every key.
+    pub fn home_search_editing(&self) -> bool {
+        self.open
             && self
                 .home
                 .as_ref()
-                .is_some_and(|h| !h.started || h.page != Page::Home)
+                .is_some_and(|h| h.page == Page::Home && h.launch.is_none() && h.search.editing)
+    }
+
+    /// Open the search box from the keyboard (`/`, Ctrl/Cmd+F). False when the home shell is not
+    /// up to take it (a game is in front, or the launch sequence is playing).
+    pub fn home_search_begin(&mut self) -> bool {
+        let Some(mut h) = self.home.take() else {
+            return false;
+        };
+        let ok = self.open && h.launch.is_none() && h.page != Page::Welcome;
+        if ok {
+            h.cancel_countdown();
+            h.begin_search(self, false);
+        }
+        self.home = Some(h);
+        ok
+    }
+
+    /// The search box's text and where it is drawn (`[x, y, w, h]` in points), for the web's
+    /// hidden text field.
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    pub fn home_search_target(&self) -> (String, Option<[f32; 4]>) {
+        self.home.as_ref().map_or((String::new(), None), |h| {
+            (
+                h.search.query.clone(),
+                h.search_bar
+                    .map(|r| [r.left(), r.top(), r.width(), r.height()]),
+            )
+        })
+    }
+
+    /// The phone's keyboard is typing into the box (web): the on-screen keyboard stays down,
+    /// whichever the tap's events reached first.
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    pub fn set_system_keys(&mut self, up: bool) {
+        if let Some(h) = self.home.as_mut() {
+            if up && h.search.editing {
+                h.search.keys = false;
+            }
+        }
+    }
+
+    /// The whole text of the box, from the phone's keyboard. Typing opens the box if the tap
+    /// that raised the keyboard did not.
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    pub fn home_search_set(&mut self, text: &str) {
+        let Some(mut h) = self.home.take() else {
+            return;
+        };
+        if !h.search.editing && self.open && h.launch.is_none() {
+            h.begin_search(self, false);
+        }
+        if h.search.editing {
+            h.search_set(text);
+        }
+        self.home = Some(h);
+    }
+
+    /// A key typed into the open search box.
+    pub fn home_search_key(&mut self, key: SearchKey) {
+        let Some(mut h) = self.home.take() else {
+            return;
+        };
+        h.search_key(self, key);
+        self.home = Some(h);
     }
 
     /// Whether the Controls page is showing.
@@ -1272,8 +1396,13 @@ impl HomeState {
         }
     }
 
-    /// The shelf: the game you left, the demo disc, your own discs.
+    /// The shelf as it shows: every case, or the ones the search keeps.
     fn cases(&self, ms: &MenuState) -> Vec<CaseItem> {
+        search::filter(self.all_cases(ms), &self.search.query)
+    }
+
+    /// The shelf: the game you left, the demo disc, your own discs.
+    fn all_cases(&self, ms: &MenuState) -> Vec<CaseItem> {
         let mut out = Vec::new();
         let current = self.feed.current.as_ref().filter(|_| self.pausing(ms));
         let demo_id = crate::app::DEMO_DISC_ID;
@@ -1447,6 +1576,12 @@ impl HomeState {
         out
     }
 
+    /// The grid shows: chosen, or while the phone's keyboard is up for the search (the results
+    /// then sit in a grid right under the box, above the keyboard, not behind it).
+    fn compact_now(&self) -> bool {
+        self.compact || (self.search.editing && crate::web_text::focused())
+    }
+
     /// Run a case's action: a disc plays the launch sequence first.
     fn activate(
         &mut self,
@@ -1510,7 +1645,8 @@ impl HomeState {
             || input.options
             || input.secondary
             || input.letter_prev
-            || input.letter_next;
+            || input.letter_next
+            || input.search;
         self.snd_confirm |= input.confirm;
         self.snd_back |= input.back;
         for (i, pressed) in [
@@ -1562,6 +1698,16 @@ impl HomeState {
             }
             return None;
         }
+        // The search box has every input while it is open (a controller types on its strip).
+        if self.page == Page::Home && self.search.editing {
+            self.update_search(ms, input);
+            return None;
+        }
+        // Start opens the search from anywhere in the shell: it is the library's.
+        if input.search && self.page != Page::Welcome {
+            self.begin_search(ms, true);
+            return None;
+        }
         if (input.tab_prev || input.tab_next) && self.page != Page::Welcome {
             self.cycle_tab(ms, if input.tab_next { 1 } else { -1 });
             return None;
@@ -1609,24 +1755,41 @@ impl HomeState {
     /// Left, right and confirm on the nav row.
     fn update_nav(&mut self, ms: &mut MenuState, input: &MenuInput) {
         let items = nav_items(self.pausing(ms));
-        self.nav = self.nav.min(items.len() - 1);
+        // On Home the search box is the row's last stop, after the tabs.
+        let last = if self.page == Page::Home {
+            items.len()
+        } else {
+            items.len() - 1
+        };
+        self.nav = self.nav.min(last);
         if input.left && self.nav > 0 {
             self.nav -= 1;
         }
-        if input.right && self.nav + 1 < items.len() {
+        if input.right && self.nav < last {
             self.nav += 1;
         }
         if input.down || input.back {
             self.zone = Zone::Body;
         }
         if input.confirm {
-            self.open_nav(ms, items[self.nav]);
+            match items.get(self.nav) {
+                Some(item) => self.open_nav(ms, *item),
+                None => {
+                    let keys = self.wants_screen_keys();
+                    self.begin_search(ms, keys);
+                }
+            }
         }
     }
 
     fn update_home(&mut self, ms: &mut MenuState, input: &MenuInput) -> Option<MenuAction> {
         if self.zone == Zone::Nav {
             self.update_nav(ms, input);
+            return None;
+        }
+        // With a search up, Back gives the whole shelf back before it does anything else.
+        if input.back && self.search.active() {
+            self.clear_search(ms, true);
             return None;
         }
         let cases = self.cases(ms);
@@ -1652,18 +1815,15 @@ impl HomeState {
             self.jump_letter(&cases, if input.letter_next { 1 } else { -1 });
             return None;
         }
-        let cols = if self.compact {
-            self.grid_cols.max(1)
-        } else {
-            1
-        };
+        let compact = self.compact_now();
+        let cols = if compact { self.grid_cols.max(1) } else { 1 };
         if input.left && self.case_focus > 0 {
             self.case_focus -= 1;
         }
         if input.right && self.case_focus < last {
             self.case_focus += 1;
         }
-        if self.compact {
+        if compact {
             if input.down && self.case_focus + cols <= last {
                 self.case_focus += cols;
             }
@@ -1859,6 +2019,7 @@ impl HomeState {
             appear,
         };
         self.section = None;
+        self.search_bar = None;
         if self.label_tex.is_none() {
             self.label_tex = decode_label(ctx);
         }
@@ -1867,7 +2028,13 @@ impl HomeState {
             self.draw_launch(ms, ctx, &mut pc);
         } else {
             match self.page {
-                Page::Home => self.draw_home(ms, ctx, &mut pc),
+                Page::Home => {
+                    self.draw_home(ms, ctx, &mut pc);
+                    let found = self.cases(ms).len();
+                    if found == 0 && self.search.active() {
+                        self.draw_no_match(&pc);
+                    }
+                }
                 Page::Welcome => self.draw_welcome(ms, &mut pc),
                 Page::Controls => controls::draw(self, ms, ctx, &mut pc),
                 Page::Slots => self.draw_section_frame(ms, &mut pc),
@@ -2406,7 +2573,7 @@ impl HomeState {
         self.case_focus = self.case_focus.min(cases.len().saturating_sub(1));
         self.letters = grid::letter_groups(&cases).len();
         let f = self.case_focus;
-        if self.compact {
+        if self.compact_now() {
             self.draw_compact(ms, ctx, pc, &cases);
             return;
         }
@@ -2486,6 +2653,8 @@ impl HomeState {
             }
         }
         let Some(item) = cases.get(f) else {
+            // An empty shelf (a search that matches nothing) still has its hints.
+            self.draw_footer(pc);
             return;
         };
         // The page's own words arrive in turn: title and line, then the button, then the
@@ -3228,7 +3397,8 @@ impl HomeState {
         } else {
             ease(self.nav_vis, f32::from(active.is_some()))
         };
-        let focused = self.zone == Zone::Nav;
+        // The search box at the row's end draws its own focus.
+        let focused = self.zone == Zone::Nav && self.nav < items.len();
         let ring_at = if focused {
             self.nav.min(items.len().saturating_sub(1)) as f32
         } else {
@@ -3329,7 +3499,9 @@ impl HomeState {
                 Rect::from_center_size(c, Vec2::new(w + 10.0, 30.0 * u)),
                 Click::TabStep(1),
             ));
+            x = c.x + w / 2.0;
         }
+        self.nav_end = x;
     }
 
     /// The phone nav: a floating pill at the bottom, clear of the touch
@@ -3578,6 +3750,16 @@ impl HomeState {
             draw_device_icon(p, c, 11.0 * u, which, fade(col, a));
             ix -= 32.0 * u;
         }
+        // The search box, in the header beside the tabs. Drawn after the page so the on-screen
+        // keyboard lies over the cases.
+        if self.page == Page::Home && self.launch.is_none() {
+            let icons_left = ix + 32.0 * u - 12.0 * u - 14.0 * u;
+            let bar = self.search_rect(lay, logo_rect, icons_left);
+            self.nav_on_search = self.nav >= items.len();
+            let found = self.cases(ms).len();
+            self.search_bar = Some(bar);
+            self.draw_search(pc, bar, found);
+        }
         if let Some(text) = warning {
             let (anchor, align) = if desktop {
                 (
@@ -3720,7 +3902,7 @@ impl HomeState {
                         self.kin
                             .drag(&mut self.list_scroll, -delta.y, now, max, bottom - top);
                     }
-                    Page::Home if self.compact => {
+                    Page::Home if self.compact_now() => {
                         let [_, max, top, bottom] = self.grid_view;
                         self.grid_target = None;
                         self.kin
@@ -3826,7 +4008,7 @@ impl HomeState {
     fn scrolls_by_finger(&self) -> bool {
         match self.page {
             Page::Game | Page::Settings | Page::Controls => true,
-            Page::Home => self.compact,
+            Page::Home => self.compact_now(),
             _ => false,
         }
     }
@@ -3838,7 +4020,29 @@ impl HomeState {
             Click::Nav(_) | Click::TabStep(_) | Click::Slider(..) | Click::Rail | Click::Logo => {}
             _ => self.snd_confirm = true,
         }
+        // A click anywhere but the box closes it, keeping what it filters.
+        if self.search.editing
+            && !matches!(
+                click,
+                Click::Search | Click::SearchClear | Click::SearchKey(..) | Click::SearchPanel
+            )
+        {
+            self.search_done();
+        }
         match click {
+            // A touch screen has no keys to type with: the letter strip comes up.
+            Click::Search => {
+                // The phone's own keyboard came up for the tap (web): ours stays down.
+                let keys = self.feed.touch && !crate::web_text::focused();
+                self.begin_search(ms, keys);
+            }
+            // While typing it undoes the search; after, the case picked from it stays.
+            Click::SearchClear => {
+                let keep = !self.search.editing;
+                self.clear_search(ms, keep);
+            }
+            Click::SearchKey(r, c) => self.tap_screen_key(ms, r, c),
+            Click::SearchPanel => {}
             Click::Nav(item) => {
                 self.open_nav(ms, item);
             }
@@ -4261,6 +4465,179 @@ mod tests {
         );
     }
 
+    fn shelf_titles(ms: &mut MenuState) -> Vec<String> {
+        let h = ms.home.take().expect("home");
+        let titles = h.cases(ms).into_iter().map(|c| c.title).collect();
+        ms.home = Some(h);
+        titles
+    }
+
+    fn focused_title(ms: &mut MenuState) -> String {
+        let h = ms.home.take().expect("home");
+        let title = h.cases(ms)[h.case_focus].title.clone();
+        ms.home = Some(h);
+        title
+    }
+
+    fn searchable_home() -> MenuState {
+        let mut ms = home(false, DemoStatus::Absent);
+        ms.open = true;
+        ms.set_library(
+            &[
+                item("Crash Bandicoot (USA)"),
+                item("CTR - Crash Team Racing (USA)"),
+                item("Half-Life (hl-psx)"),
+                item("WipEout (USA)"),
+            ],
+            &[],
+            &[],
+        );
+        ms
+    }
+
+    #[test]
+    fn typing_narrows_the_shelf_and_escape_gives_it_all_back() {
+        let mut ms = searchable_home();
+        let all = shelf_titles(&mut ms);
+        // Focus on WipEout before searching: clearing comes back to it.
+        let wipeout = all
+            .iter()
+            .position(|t| t == "WipEout (USA)")
+            .expect("wipeout");
+        ms.home.as_mut().expect("home").case_focus = wipeout;
+        assert!(ms.home_search_begin());
+        assert!(ms.home_search_editing());
+        for c in "CRASH".chars() {
+            ms.home_search_key(SearchKey::Type(c));
+        }
+        assert_eq!(
+            shelf_titles(&mut ms),
+            ["Crash Bandicoot (USA)", "CTR - Crash Team Racing (USA)"],
+            "only the matches, never the folder case"
+        );
+        assert_eq!(focused_title(&mut ms), "Crash Bandicoot (USA)");
+        ms.home_search_key(SearchKey::Cancel);
+        assert!(!ms.home_search_editing());
+        assert_eq!(shelf_titles(&mut ms), all);
+        assert_eq!(focused_title(&mut ms), "WipEout (USA)");
+    }
+
+    #[test]
+    fn enter_keeps_the_filter_and_back_clears_it_before_anything_else() {
+        let mut ms = searchable_home();
+        ms.home_search_begin();
+        for c in "half".chars() {
+            ms.home_search_key(SearchKey::Type(c));
+        }
+        ms.home_search_key(SearchKey::Done);
+        assert!(!ms.home_search_editing());
+        assert_eq!(shelf_titles(&mut ms), ["Half-Life (hl-psx)"]);
+        // The PS button is Back while a filter is up, and Back clears it: the shell stays.
+        assert!(ms.home_blocks_ps_button());
+        press(
+            &mut ms,
+            MenuInput {
+                back: true,
+                ..MenuInput::default()
+            },
+        );
+        assert!(ms.open);
+        assert_eq!(shelf_titles(&mut ms).len(), 5);
+        assert_eq!(
+            focused_title(&mut ms),
+            "Half-Life (hl-psx)",
+            "the pick stays in focus"
+        );
+    }
+
+    #[test]
+    fn a_controller_types_on_the_strip() {
+        let mut ms = searchable_home();
+        press(
+            &mut ms,
+            MenuInput {
+                search: true,
+                ..MenuInput::default()
+            },
+        );
+        assert!(ms.home_search_editing());
+        assert!(ms.home.as_ref().expect("home").search.keys);
+        // The keyboard starts on 1: down to Q, right to W.
+        for input in [
+            MenuInput {
+                down: true,
+                ..MenuInput::default()
+            },
+            MenuInput {
+                right: true,
+                ..MenuInput::default()
+            },
+        ] {
+            press(&mut ms, input);
+        }
+        press(
+            &mut ms,
+            MenuInput {
+                confirm: true,
+                ..MenuInput::default()
+            },
+        );
+        assert_eq!(ms.home.as_ref().expect("home").search.query, "w");
+        assert_eq!(shelf_titles(&mut ms), ["WipEout (USA)"]);
+        // Square erases, Circle closes the box; with nothing typed the shelf is whole again.
+        for input in [
+            MenuInput {
+                secondary: true,
+                ..MenuInput::default()
+            },
+            MenuInput {
+                back: true,
+                ..MenuInput::default()
+            },
+        ] {
+            press(&mut ms, input);
+        }
+        assert!(!ms.home_search_editing());
+        assert_eq!(shelf_titles(&mut ms).len(), 5);
+    }
+
+    #[test]
+    fn the_search_box_is_the_last_stop_of_the_tab_row() {
+        let mut ms = searchable_home();
+        let mv = |up: bool, right: bool, confirm: bool| MenuInput {
+            up,
+            right,
+            confirm,
+            ..MenuInput::default()
+        };
+        press(&mut ms, mv(true, false, false));
+        // Home, Settings, Controls, then the box.
+        for _ in 0..5 {
+            press(&mut ms, mv(false, true, false));
+        }
+        let h = ms.home.as_ref().expect("home");
+        assert_eq!(h.zone, Zone::Nav);
+        assert_eq!(h.nav, 3, "stops on the box, never past it");
+        press(&mut ms, mv(false, false, true));
+        assert!(ms.home_search_editing());
+        assert_eq!(ms.home.as_ref().expect("home").page, Page::Home);
+    }
+
+    #[test]
+    fn start_searches_from_another_page() {
+        let mut ms = searchable_home();
+        ms.home_goto("Settings");
+        press(
+            &mut ms,
+            MenuInput {
+                search: true,
+                ..MenuInput::default()
+            },
+        );
+        assert_eq!(ms.home.as_ref().expect("home").page, Page::Home);
+        assert!(ms.home_search_editing());
+    }
+
     /// Run the clocks the way a drawn frame does, without drawing.
     fn step(ms: &mut MenuState, secs: f32) {
         let mut h = ms.home.take().expect("home");
@@ -4524,6 +4901,24 @@ mod tests {
             },
         );
         assert_eq!(press(&mut ms, confirm), Some(MenuAction::ChooseGamesPath));
+    }
+
+    #[test]
+    fn asking_for_a_page_by_name_ends_a_launch_sequence_that_is_holding_the_disc() {
+        let mut ms = home(false, DemoStatus::Ready);
+        press(
+            &mut ms,
+            MenuInput {
+                confirm: true,
+                ..Default::default()
+            },
+        );
+        assert!(ms.home.as_ref().expect("home").launch.is_some());
+        assert!(ms.home_goto("Controls"));
+        assert!(
+            ms.home.as_ref().expect("home").launch.is_none(),
+            "the Controls page shows, not the spinning disc"
+        );
     }
 
     #[test]

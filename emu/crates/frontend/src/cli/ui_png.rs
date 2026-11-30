@@ -53,6 +53,15 @@ pub struct UiPngArgs {
     /// With `--home`: pretend a controller is connected (button glyphs instead of key caps).
     #[arg(long)]
     pub pad: bool,
+    /// With `--home`: filter the shelf with this search, the box open for typing.
+    #[arg(long)]
+    pub search: Option<String>,
+    /// With `--search`: the on-screen keyboard is up, this key in focus (`ROW,KEY`, from 0).
+    #[arg(long, requires = "search")]
+    pub search_keys: Option<String>,
+    /// With `--search`: the box closed, its filter kept.
+    #[arg(long, requires = "search")]
+    pub search_done: bool,
     /// With `--home`: the focused case.
     #[arg(long, default_value_t = 0)]
     pub case: usize,
@@ -101,6 +110,18 @@ pub struct UiPngArgs {
     /// Texture filter to show: none or edge.
     #[arg(long, default_value = "none")]
     pub filter: String,
+}
+
+fn search_keys(args: &UiPngArgs) -> Result<Option<(usize, usize)>, String> {
+    let Some(spec) = args.search_keys.as_deref() else {
+        return Ok(None);
+    };
+    let bad = || format!("--search-keys wants ROW,KEY, got {spec}");
+    let (r, c) = spec.split_once(',').ok_or_else(bad)?;
+    Ok(Some((
+        r.trim().parse().map_err(|_| bad())?,
+        c.trim().parse().map_err(|_| bad())?,
+    )))
 }
 
 pub(super) fn render(args: UiPngArgs) -> Result<(), String> {
@@ -205,6 +226,11 @@ fn render_in(args: &UiPngArgs, root: &Path) -> Result<(), String> {
                 args.countdown,
                 args.launch,
             );
+            if let Some(query) = args.search.as_deref() {
+                state
+                    .menu
+                    .home_preview_search(query, search_keys(args)?, args.search_done);
+            }
         }
         View::Window => {
             state.menu.open = false;

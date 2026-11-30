@@ -68,6 +68,8 @@ mod session;
 mod theme;
 mod ui;
 mod ui_sound;
+// The phone's keyboard for the search box (no-ops on native).
+mod web_text;
 // Browser glue for the touch controller (no-ops on native).
 mod web_touch;
 
@@ -468,6 +470,7 @@ impl Shell {
         eprintln!("{audio_status}");
         let mut input = input::InputRouter::new();
         web_touch::install_listeners();
+        web_text::install();
         input
             .touch_mut()
             .set_coarse_pointer(web_touch::coarse_pointer());
@@ -1227,6 +1230,27 @@ impl ApplicationHandler for Shell {
                     }
                     return;
                 }
+                // The home shelf's search box owns the keyboard while it is open: letters
+                // type (even ones bound to pad buttons), Backspace erases, Enter and the
+                // arrows close it keeping the filter, Escape clears it. Held keys are
+                // dropped like the capture above, so none stays wedged in the pad mask.
+                if self.state.menu.home_search_editing() {
+                    self.host_input.clear();
+                    if state == ElementState::Pressed {
+                        if let Some(key) = search_key(&logical_key, self.modifiers) {
+                            self.state.menu.home_search_key(key);
+                        }
+                    }
+                    return;
+                }
+                if state == ElementState::Pressed
+                    && !repeat
+                    && is_search_shortcut(&logical_key, self.modifiers)
+                    && self.state.menu.home_search_begin()
+                {
+                    self.host_input.clear();
+                    return;
+                }
                 // Pad state tracks both press AND release continuously
                 // so held buttons keep polling as "pressed". Auto-repeat
                 // events are ignored -- the key is already down, and the
@@ -1552,6 +1576,7 @@ impl ApplicationHandler for Shell {
                 input.letter_next |= pad_frame.menu_letter_next;
                 input.options |= pad_frame.menu_options;
                 input.secondary |= pad_frame.menu_secondary;
+                input.search |= pad_frame.menu_search;
 
                 // Escape is the "PS button" -- it toggles between
                 // "game running" and "game paused + menu open".
@@ -2223,6 +2248,20 @@ impl ApplicationHandler for Shell {
             }
             // Apply any game file the user picked since the last frame.
             self.state.poll_web_uploads();
+            // The phone's keyboard and the search box.
+            for event in web_text::take() {
+                match event {
+                    web_text::TextEvent::Value(text) => self.state.menu.home_search_set(&text),
+                    web_text::TextEvent::Done => {
+                        if self.state.menu.home_search_editing() {
+                            self.state.menu.home_search_key(ui::menu::SearchKey::Done);
+                        }
+                    }
+                }
+            }
+            let (query, target) = self.state.menu.home_search_target();
+            web_text::sync(self.state.menu.home_search_editing(), &query, target);
+            self.state.menu.set_system_keys(web_text::focused());
             // Embed mode: host commands in, run-state changes out.
             web_embed::tick(&mut self.state);
             // winit on web does not auto-size the canvas to the page, so the
@@ -2234,8 +2273,16 @@ impl ApplicationHandler for Shell {
                 if let Some(desired) = web_window_logical_size() {
                     let sf = gfx.window.scale_factor();
                     let current = gfx.window.inner_size().to_logical::<f64>(sf);
-                    if (current.width - desired.width).abs() > 0.5
-                        || (current.height - desired.height).abs() > 0.5
+                    // The phone's keyboard, up for the search box, shortens the page: keep the
+                    // canvas as it was and let the keyboard cover its bottom, rather than
+                    // squeeze the whole shell into what is left (a turn of the phone still
+                    // resizes).
+                    let keyboard_up = web_text::focused()
+                        && (current.width - desired.width).abs() <= 0.5
+                        && desired.height < current.height;
+                    if !keyboard_up
+                        && ((current.width - desired.width).abs() > 0.5
+                            || (current.height - desired.height).abs() > 0.5)
                     {
                         let _ = gfx.window.request_inner_size(desired);
                     }
@@ -2474,6 +2521,42 @@ fn web_window_logical_size() -> Option<winit::dpi::LogicalSize<f64>> {
 #[cfg(feature = "editor")]
 fn editor_owns_escape(editor_workspace: bool, play_captured: bool, menu_open: bool) -> bool {
     editor_workspace && !play_captured && !menu_open
+}
+
+/// `/`, or Ctrl+F (Cmd+F on a Mac): search the home shelf.
+fn is_search_shortcut(key: &Key, modifiers: ModifiersState) -> bool {
+    let Key::Character(text) = key else {
+        return false;
+    };
+    let command = if cfg!(target_os = "macos") {
+        modifiers.super_key()
+    } else {
+        modifiers.control_key()
+    };
+    (text.as_str() == "/" && !command && !modifiers.alt_key())
+        || (command && text.eq_ignore_ascii_case("f"))
+}
+
+/// What a key does to the open search box, if anything.
+fn search_key(key: &Key, modifiers: ModifiersState) -> Option<ui::menu::SearchKey> {
+    use ui::menu::SearchKey;
+    match key {
+        Key::Named(NamedKey::Escape) => Some(SearchKey::Cancel),
+        Key::Named(
+            NamedKey::Enter
+            | NamedKey::Tab
+            | NamedKey::ArrowUp
+            | NamedKey::ArrowDown
+            | NamedKey::ArrowLeft
+            | NamedKey::ArrowRight,
+        ) => Some(SearchKey::Done),
+        Key::Named(NamedKey::Backspace | NamedKey::Delete) => Some(SearchKey::Erase),
+        Key::Named(NamedKey::Space) => Some(SearchKey::Type(' ')),
+        // Shortcuts (Cmd+Q, Ctrl+C) are not text.
+        Key::Character(_) if modifiers.control_key() || modifiers.super_key() => None,
+        Key::Character(text) => text.chars().next().map(SearchKey::Type),
+        _ => None,
+    }
 }
 
 /// OR a keypress into the next-frame Menu input. `Escape` both toggles
