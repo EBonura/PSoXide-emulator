@@ -4,6 +4,11 @@
 //! (official `rmcp` SDK, streamable HTTP at `/mcp`): screenshot, read/write
 //! RAM+VRAM, step frames, toggle wireframe, load a game, reset.
 //!
+//! The `ui_*` tools drive the window itself, the editor included: they queue
+//! synthetic pointer and keyboard input one egui frame at a time and capture
+//! the painted window, so an agent works in the same open editor as the user
+//! and through the same tools a mouse reaches.
+//!
 //! ## Threading
 //! The emulator (`AppState.bus`) is single-threaded and non-`Send` (wgpu), so
 //! it never leaves the winit main loop. The HTTP server runs on its own thread
@@ -66,11 +71,35 @@ enum Cmd {
     },
     Reset(Reply<String>),
     Status(Reply<String>),
+    /// Synthetic input, one entry per egui frame.
+    Ui {
+        frames: Vec<UiFrame>,
+        reply: Reply<String>,
+    },
+    /// The whole window as egui painted it, scaled to one pixel per point.
+    UiScreenshot(Reply<Vec<u8>>),
+}
+
+/// The input of one egui frame.
+struct UiFrame {
+    events: Vec<egui::Event>,
+    modifiers: egui::Modifiers,
+}
+
+/// Queued window work. Input frames are fed one per redraw; a reply marker
+/// follows the frames it answers for.
+enum UiItem {
+    Frame(UiFrame),
+    Done(Reply<String>),
+    Shot(Reply<Vec<u8>>),
 }
 
 /// Receiver end, owned by the main loop. Drained every redraw.
 pub struct McpBridge {
     rx: mpsc::UnboundedReceiver<Cmd>,
+    ui: std::collections::VecDeque<UiItem>,
+    /// A screenshot whose frame has been requested and not yet painted.
+    shot: Option<Reply<Vec<u8>>>,
 }
 
 impl McpBridge {
@@ -78,8 +107,45 @@ impl McpBridge {
     /// returns once the queue is empty. Called from the top of `RedrawRequested`.
     pub fn drain(&mut self, state: &mut AppState) {
         while let Ok(cmd) = self.rx.try_recv() {
-            handle(cmd, state);
+            match cmd {
+                Cmd::Ui { frames, reply } => {
+                    self.ui.extend(frames.into_iter().map(UiItem::Frame));
+                    self.ui.push_back(UiItem::Done(reply));
+                }
+                Cmd::UiScreenshot(reply) => self.ui.push_back(UiItem::Shot(reply)),
+                cmd => handle(cmd, state),
+            }
         }
+    }
+
+    /// Feed the next queued input frame to egui and hand over a finished
+    /// capture. Called before every paint; returns whether another redraw is
+    /// needed to work through the queue.
+    pub fn pump_ui(&mut self, gfx: &mut crate::gfx::Graphics) -> bool {
+        if let Some(frame) = gfx.take_captured_frame() {
+            if let Some(reply) = self.shot.take() {
+                let _ = reply.send(png_at_point_scale(frame));
+            }
+        }
+        while self.shot.is_none() {
+            match self.ui.pop_front() {
+                Some(UiItem::Frame(frame)) => {
+                    let input = gfx.egui_winit.egui_input_mut();
+                    input.modifiers = frame.modifiers;
+                    input.events.extend(frame.events);
+                    break;
+                }
+                Some(UiItem::Done(reply)) => {
+                    let _ = reply.send(Ok("ok".to_string()));
+                }
+                Some(UiItem::Shot(reply)) => {
+                    gfx.request_frame_capture();
+                    self.shot = Some(reply);
+                }
+                None => break,
+            }
+        }
+        !self.ui.is_empty() || self.shot.is_some()
     }
 }
 
@@ -118,7 +184,11 @@ pub fn start() -> Option<McpBridge> {
         });
 
     match spawned {
-        Ok(_) => Some(McpBridge { rx }),
+        Ok(_) => Some(McpBridge {
+            rx,
+            ui: std::collections::VecDeque::new(),
+            shot: None,
+        }),
         Err(e) => {
             eprintln!("[mcp] thread spawn failed: {e}");
             None
@@ -209,6 +279,13 @@ fn handle(cmd: Cmd, state: &mut AppState) {
         }
         Cmd::Status(reply) => {
             let _ = reply.send(Ok(status(state)));
+        }
+        // Window work is queued by `McpBridge::drain`, never executed here.
+        Cmd::Ui { reply, .. } => {
+            let _ = reply.send(Err("window input was not queued".to_string()));
+        }
+        Cmd::UiScreenshot(reply) => {
+            let _ = reply.send(Err("window capture was not queued".to_string()));
         }
     }
 }
@@ -355,6 +432,179 @@ fn png_from_rgba(rgba: &[u8], w: u32, h: u32) -> Result<Vec<u8>, String> {
     Ok(png.into_inner())
 }
 
+/// Encode a captured window frame with one pixel per egui point, so a
+/// coordinate read off the picture is the coordinate the `ui_*` tools take.
+fn png_at_point_scale(frame: crate::gfx::CapturedFrame) -> Result<Vec<u8>, String> {
+    let img = image::RgbaImage::from_raw(frame.width, frame.height, frame.rgba)
+        .ok_or("captured frame does not match its dimensions")?;
+    let scale = frame.pixels_per_point.max(0.01);
+    let (w, h) = (
+        ((frame.width as f32 / scale).round() as u32).max(1),
+        ((frame.height as f32 / scale).round() as u32).max(1),
+    );
+    let img = if (w, h) == (frame.width, frame.height) {
+        img
+    } else {
+        image::imageops::resize(&img, w, h, image::imageops::FilterType::Triangle)
+    };
+    let mut png = std::io::Cursor::new(Vec::new());
+    img.write_to(&mut png, image::ImageFormat::Png)
+        .map_err(|e| format!("png encode: {e}"))?;
+    Ok(png.into_inner())
+}
+
+// --- synthetic input --------------------------------------------------------
+
+/// `"Cmd+Shift+Z"` style modifiers. Cmd is the platform command key.
+fn parse_modifiers(names: &[&str]) -> Result<egui::Modifiers, String> {
+    let mut m = egui::Modifiers::NONE;
+    for name in names {
+        match name.to_ascii_lowercase().as_str() {
+            "cmd" | "command" | "meta" | "super" => {
+                m.command = true;
+                if cfg!(target_os = "macos") {
+                    m.mac_cmd = true;
+                } else {
+                    m.ctrl = true;
+                }
+            }
+            "ctrl" | "control" => {
+                m.ctrl = true;
+                if !cfg!(target_os = "macos") {
+                    m.command = true;
+                }
+            }
+            "shift" => m.shift = true,
+            "alt" | "option" | "opt" => m.alt = true,
+            other => {
+                return Err(format!(
+                    "unknown modifier `{other}` (cmd, ctrl, shift, alt)"
+                ))
+            }
+        }
+    }
+    Ok(m)
+}
+
+fn modifiers_of(spec: Option<&str>) -> Result<egui::Modifiers, String> {
+    match spec.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(spec) => parse_modifiers(&spec.split('+').map(str::trim).collect::<Vec<_>>()),
+        None => Ok(egui::Modifiers::NONE),
+    }
+}
+
+fn button_of(name: Option<&str>) -> Result<egui::PointerButton, String> {
+    match name.unwrap_or("left").to_ascii_lowercase().as_str() {
+        "left" | "primary" => Ok(egui::PointerButton::Primary),
+        "right" | "secondary" => Ok(egui::PointerButton::Secondary),
+        "middle" => Ok(egui::PointerButton::Middle),
+        other => Err(format!("unknown button `{other}` (left, right, middle)")),
+    }
+}
+
+fn frame(events: Vec<egui::Event>, modifiers: egui::Modifiers) -> UiFrame {
+    UiFrame { events, modifiers }
+}
+
+/// A closing frame with no modifiers held, so the effect of the frames
+/// before it is painted and a synthetic Shift does not outlive its gesture.
+fn settle() -> UiFrame {
+    frame(Vec::new(), egui::Modifiers::NONE)
+}
+
+fn button_event(
+    pos: egui::Pos2,
+    button: egui::PointerButton,
+    pressed: bool,
+    modifiers: egui::Modifiers,
+) -> egui::Event {
+    egui::Event::PointerButton {
+        pos,
+        button,
+        pressed,
+        modifiers,
+    }
+}
+
+fn click_frames(
+    pos: egui::Pos2,
+    button: egui::PointerButton,
+    count: u32,
+    modifiers: egui::Modifiers,
+) -> Vec<UiFrame> {
+    let mut frames = vec![frame(vec![egui::Event::PointerMoved(pos)], modifiers)];
+    for _ in 0..count.clamp(1, 3) {
+        frames.push(frame(
+            vec![button_event(pos, button, true, modifiers)],
+            modifiers,
+        ));
+        frames.push(frame(
+            vec![button_event(pos, button, false, modifiers)],
+            modifiers,
+        ));
+    }
+    frames.push(settle());
+    frames
+}
+
+/// Press at the first point, move through the rest in `steps` moves per
+/// segment, release at the last.
+fn drag_frames(
+    path: &[egui::Pos2],
+    steps: u32,
+    button: egui::PointerButton,
+    modifiers: egui::Modifiers,
+) -> Result<Vec<UiFrame>, String> {
+    let (Some(&first), Some(&last)) = (path.first(), path.last()) else {
+        return Err("a drag needs at least two points".to_string());
+    };
+    if path.len() < 2 {
+        return Err("a drag needs at least two points".to_string());
+    }
+    let steps = steps.clamp(1, 60);
+    let mut frames = vec![
+        frame(vec![egui::Event::PointerMoved(first)], modifiers),
+        frame(
+            vec![button_event(first, button, true, modifiers)],
+            modifiers,
+        ),
+    ];
+    for pair in path.windows(2) {
+        for i in 1..=steps {
+            let pos = pair[0].lerp(pair[1], i as f32 / steps as f32);
+            frames.push(frame(vec![egui::Event::PointerMoved(pos)], modifiers));
+        }
+    }
+    frames.push(frame(
+        vec![button_event(last, button, false, modifiers)],
+        modifiers,
+    ));
+    frames.push(settle());
+    Ok(frames)
+}
+
+/// `"Space"`, `"Cmd+Z"`, `"Shift+Delete"`: the last part is the key, by
+/// egui's key name; the parts before it are modifiers.
+fn key_frames(spec: &str) -> Result<Vec<UiFrame>, String> {
+    let parts: Vec<&str> = spec.split('+').map(str::trim).collect();
+    let (name, mods) = parts.split_last().ok_or("empty key")?;
+    let modifiers = parse_modifiers(mods)?;
+    let key = egui::Key::from_name(name)
+        .ok_or_else(|| format!("unknown key `{name}` (egui key names: A, 1, Enter, Escape, Space, Tab, Delete, ArrowUp, F1, ...)"))?;
+    let event = |pressed| egui::Event::Key {
+        key,
+        physical_key: None,
+        pressed,
+        repeat: false,
+        modifiers,
+    };
+    Ok(vec![
+        frame(vec![event(true)], modifiers),
+        frame(vec![event(false)], modifiers),
+        settle(),
+    ])
+}
+
 use psx_hw::hash::fnv1a_64 as fnv1a;
 
 // ---------------------------------------------------------------------------
@@ -421,6 +671,67 @@ struct ToggleWireframeReq {
 struct LoadGameReq {
     /// Absolute path to a disc image (.cue/.bin/.iso/.ccd) or PSX-EXE (.exe).
     path: String,
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+struct UiClickReq {
+    /// Window position in egui points: the pixel position in a `ui_screenshot`.
+    x: f32,
+    y: f32,
+    /// left (default), right or middle.
+    button: Option<String>,
+    /// 1 (default), 2 for a double click, 3 for a triple click.
+    count: Option<u32>,
+    /// Held modifiers, e.g. "Shift" or "Cmd+Alt".
+    modifiers: Option<String>,
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+struct UiDragReq {
+    /// Two or more `[x, y]` points in egui points: press at the first, move
+    /// through the rest, release at the last.
+    path: Vec<[f32; 2]>,
+    /// Pointer moves per segment (default 8). More is a slower, smoother drag.
+    steps: Option<u32>,
+    /// left (default), right or middle.
+    button: Option<String>,
+    /// Held modifiers, e.g. "Shift" or "Cmd+Alt".
+    modifiers: Option<String>,
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+struct UiMoveReq {
+    x: f32,
+    y: f32,
+    /// Held modifiers, e.g. "Alt".
+    modifiers: Option<String>,
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+struct UiScrollReq {
+    x: f32,
+    y: f32,
+    /// Scroll in points; positive dy scrolls the content down the screen.
+    dx: Option<f32>,
+    dy: f32,
+    /// Held modifiers, e.g. "Cmd" to zoom where the view supports it.
+    modifiers: Option<String>,
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+struct UiKeyReq {
+    /// A key or shortcut by egui key name: "Space", "Escape", "Enter", "R", "Cmd+Z", "Shift+Delete".
+    key: String,
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+struct UiTypeReq {
+    /// Text typed into the focused field.
+    text: String,
+}
+
+fn bad_request(message: String) -> ErrorData {
+    ErrorData::invalid_params(message, None)
 }
 
 fn png_result(png: Vec<u8>) -> CallToolResult {
@@ -524,12 +835,116 @@ impl PsxMcp {
     async fn status(&self) -> Result<CallToolResult, ErrorData> {
         Ok(text_result(self.call(Cmd::Status).await?))
     }
+
+    #[rmcp::tool(
+        description = "PNG of the whole window as painted (editor UI included), one pixel per egui point: read coordinates for the other ui_* tools straight off it."
+    )]
+    async fn ui_screenshot(&self) -> Result<CallToolResult, ErrorData> {
+        Ok(png_result(self.call(Cmd::UiScreenshot).await?))
+    }
+
+    #[rmcp::tool(description = "Click in the window at a point (egui points).")]
+    async fn ui_click(
+        &self,
+        Parameters(req): Parameters<UiClickReq>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let modifiers = modifiers_of(req.modifiers.as_deref()).map_err(bad_request)?;
+        let button = button_of(req.button.as_deref()).map_err(bad_request)?;
+        let frames = click_frames(
+            egui::pos2(req.x, req.y),
+            button,
+            req.count.unwrap_or(1),
+            modifiers,
+        );
+        self.ui(frames).await
+    }
+
+    #[rmcp::tool(
+        description = "Drag in the window: press at the first point of `path`, move through the rest, release at the last (egui points)."
+    )]
+    async fn ui_drag(
+        &self,
+        Parameters(req): Parameters<UiDragReq>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let modifiers = modifiers_of(req.modifiers.as_deref()).map_err(bad_request)?;
+        let button = button_of(req.button.as_deref()).map_err(bad_request)?;
+        let path: Vec<egui::Pos2> = req.path.iter().map(|p| egui::pos2(p[0], p[1])).collect();
+        let frames =
+            drag_frames(&path, req.steps.unwrap_or(8), button, modifiers).map_err(bad_request)?;
+        self.ui(frames).await
+    }
+
+    #[rmcp::tool(
+        description = "Move the pointer to a point without pressing (hover, tool previews)."
+    )]
+    async fn ui_move(
+        &self,
+        Parameters(req): Parameters<UiMoveReq>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let modifiers = modifiers_of(req.modifiers.as_deref()).map_err(bad_request)?;
+        let pos = egui::pos2(req.x, req.y);
+        // The modifiers stay held with the pointer: no settling frame.
+        self.ui(vec![frame(vec![egui::Event::PointerMoved(pos)], modifiers)])
+            .await
+    }
+
+    #[rmcp::tool(
+        description = "Scroll the wheel at a point (points; positive dy scrolls content down the screen)."
+    )]
+    async fn ui_scroll(
+        &self,
+        Parameters(req): Parameters<UiScrollReq>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let modifiers = modifiers_of(req.modifiers.as_deref()).map_err(bad_request)?;
+        let pos = egui::pos2(req.x, req.y);
+        let wheel = egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(req.dx.unwrap_or(0.0), req.dy),
+            modifiers,
+        };
+        self.ui(vec![
+            frame(vec![egui::Event::PointerMoved(pos)], modifiers),
+            frame(vec![wheel], modifiers),
+            settle(),
+        ])
+        .await
+    }
+
+    #[rmcp::tool(
+        description = "Press a key or shortcut: \"Space\", \"Escape\", \"R\", \"Cmd+Z\", \"Shift+Delete\"."
+    )]
+    async fn ui_key(
+        &self,
+        Parameters(req): Parameters<UiKeyReq>,
+    ) -> Result<CallToolResult, ErrorData> {
+        self.ui(key_frames(&req.key).map_err(bad_request)?).await
+    }
+
+    #[rmcp::tool(description = "Type text into the focused field.")]
+    async fn ui_type(
+        &self,
+        Parameters(req): Parameters<UiTypeReq>,
+    ) -> Result<CallToolResult, ErrorData> {
+        self.ui(vec![
+            frame(vec![egui::Event::Text(req.text)], egui::Modifiers::NONE),
+            settle(),
+        ])
+        .await
+    }
+}
+
+impl PsxMcp {
+    /// Queue input frames and answer once the window has taken them all.
+    async fn ui(&self, frames: Vec<UiFrame>) -> Result<CallToolResult, ErrorData> {
+        let reply = self.call(|reply| Cmd::Ui { frames, reply }).await?;
+        Ok(text_result(reply))
+    }
 }
 
 #[rmcp::tool_handler(
     name = "psoxide",
     version = "0.1.0",
-    instructions = "Drive the live PSoXide PS1 emulator: screenshot, dump_vram, read_ram/read_word/write_ram, pause/resume/step, toggle_wireframe, load_game, reset, status."
+    instructions = "Drive the live PSoXide PS1 emulator: screenshot, dump_vram, read_ram/read_word/write_ram, pause/resume/step, toggle_wireframe, load_game, reset, status. Drive the open window, the editor included, as a user would: ui_screenshot (one pixel per point), then ui_click, ui_drag, ui_move, ui_scroll, ui_key, ui_type with coordinates read off it."
 )]
 impl ServerHandler for PsxMcp {}
 
@@ -557,6 +972,77 @@ fn parse_hex(s: &str) -> Result<Vec<u8>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_shortcut_is_modifiers_then_one_key_pressed_and_released() {
+        let frames = key_frames("Cmd+Shift+Z").unwrap();
+        // Down, up, and a frame that lets go of the modifiers.
+        assert_eq!(frames.len(), 3);
+        for (frame, down) in frames.iter().zip([true, false]) {
+            assert!(frame.modifiers.command && frame.modifiers.shift);
+            assert!(matches!(
+                frame.events[..],
+                [egui::Event::Key { key: egui::Key::Z, pressed, .. }] if pressed == down
+            ));
+        }
+        assert_eq!(frames[2].modifiers, egui::Modifiers::NONE);
+        assert!(frames[2].events.is_empty());
+        assert!(key_frames("Cmd+NoSuchKey").is_err());
+        assert!(key_frames("Hyper+Z").is_err());
+    }
+
+    #[test]
+    fn a_drag_presses_at_the_first_point_and_releases_at_the_last() {
+        let path = [egui::pos2(10.0, 10.0), egui::pos2(30.0, 10.0)];
+        let frames = drag_frames(
+            &path,
+            2,
+            egui::PointerButton::Primary,
+            egui::Modifiers::NONE,
+        )
+        .unwrap();
+        // Move there, press, two moves along the segment, release, settle.
+        assert_eq!(frames.len(), 6);
+        assert!(matches!(
+            frames[1].events[..],
+            [egui::Event::PointerButton { pos, pressed: true, .. }] if pos == path[0]
+        ));
+        assert!(matches!(
+            frames[2].events[..],
+            [egui::Event::PointerMoved(pos)] if pos == egui::pos2(20.0, 10.0)
+        ));
+        assert!(matches!(
+            frames[4].events[..],
+            [egui::Event::PointerButton { pos, pressed: false, .. }] if pos == path[1]
+        ));
+        assert!(drag_frames(
+            &path[..1],
+            2,
+            egui::PointerButton::Primary,
+            egui::Modifiers::NONE
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn a_click_count_is_held_to_a_triple_click() {
+        let at = egui::pos2(5.0, 5.0);
+        let presses = |count| {
+            click_frames(
+                at,
+                egui::PointerButton::Primary,
+                count,
+                egui::Modifiers::NONE,
+            )
+            .iter()
+            .flat_map(|f| &f.events)
+            .filter(|e| matches!(e, egui::Event::PointerButton { pressed: true, .. }))
+            .count()
+        };
+        assert_eq!(presses(0), 1);
+        assert_eq!(presses(2), 2);
+        assert_eq!(presses(9), 3);
+    }
 
     #[test]
     fn parse_hex_roundtrips_and_ignores_whitespace() {
@@ -639,6 +1125,13 @@ mod tests {
         .await;
         for tool in [
             "screenshot",
+            "ui_screenshot",
+            "ui_click",
+            "ui_drag",
+            "ui_move",
+            "ui_scroll",
+            "ui_key",
+            "ui_type",
             "toggle_wireframe",
             "read_ram",
             "load_game",

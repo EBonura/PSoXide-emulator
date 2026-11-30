@@ -71,6 +71,12 @@ pub struct Graphics {
     /// editor's File > Quit). Taken by the shell, which runs the same exit
     /// path as the window's close button.
     close_requested: bool,
+    /// Set by the live control server: the next frame is also rendered
+    /// offscreen and read back into `captured_frame`.
+    capture_next: bool,
+    /// The last captured window frame as RGBA8 with its size in pixels and
+    /// the pixels-per-point it was rendered at.
+    captured_frame: Option<CapturedFrame>,
     /// Egui-side handle for the VRAM texture; panels reference it via
     /// [`Graphics::vram_texture_id`].
     vram_texture_id: egui::TextureId,
@@ -217,6 +223,8 @@ impl Graphics {
             vram_render_view,
             last_repaint_delay: std::time::Duration::MAX,
             close_requested: false,
+            capture_next: false,
+            captured_frame: None,
             vram_texture_id,
             display_texture,
             display_texture_id,
@@ -246,6 +254,17 @@ impl Graphics {
     /// frame (`Duration::MAX` when nothing is animating).
     pub fn repaint_delay(&self) -> std::time::Duration {
         self.last_repaint_delay
+    }
+
+    /// Ask for the next rendered frame to be captured (the whole window,
+    /// exactly what egui painted). Collect it with [`Self::take_captured_frame`].
+    pub fn request_frame_capture(&mut self) {
+        self.capture_next = true;
+    }
+
+    /// The frame captured after [`Self::request_frame_capture`], once.
+    pub fn take_captured_frame(&mut self) -> Option<CapturedFrame> {
+        self.captured_frame.take()
     }
 
     /// True once after egui asked to close the window.
@@ -640,8 +659,14 @@ impl Graphics {
         }
         profile.paint_ms = elapsed_ms(t);
 
+        let capture = std::mem::take(&mut self.capture_next)
+            .then(|| self.encode_frame_capture(&mut encoder, &paint_jobs, &screen_desc));
+
         let t = Instant::now();
         self.queue.submit(Some(encoder.finish()));
+        if let Some(capture) = capture {
+            self.captured_frame = self.read_frame_capture(capture, screen_desc.pixels_per_point);
+        }
         for id in &full_output.textures_delta.free {
             self.egui_renderer.free_texture(id);
         }
@@ -652,6 +677,144 @@ impl Graphics {
         profile.submit_present_ms = elapsed_ms(t);
         profile.total_ms = elapsed_ms(total_start);
         profile
+    }
+}
+
+/// A window frame read back for the live control server.
+pub struct CapturedFrame {
+    pub rgba: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+    pub pixels_per_point: f32,
+}
+
+/// A frame capture between encoding and readback.
+struct PendingCapture {
+    buffer: wgpu::Buffer,
+    width: u32,
+    height: u32,
+    padded_row: u32,
+}
+
+impl Graphics {
+    /// Paint the same egui frame into an offscreen texture and queue its
+    /// copy into a mappable buffer. The surface texture itself cannot be
+    /// read back, so the capture repeats the pass.
+    fn encode_frame_capture(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        paint_jobs: &[egui::ClippedPrimitive],
+        screen_desc: &egui_wgpu::ScreenDescriptor,
+    ) -> PendingCapture {
+        let (width, height) = (self.config.width.max(1), self.config.height.max(1));
+        let size = wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        };
+        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("psoxide3-frame-capture"),
+            size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: self.config.format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        {
+            let mut rpass = encoder
+                .begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("psoxide3-egui-capture"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &view,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color {
+                                r: 0.04,
+                                g: 0.04,
+                                b: 0.06,
+                                a: 1.0,
+                            }),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    occlusion_query_set: None,
+                    timestamp_writes: None,
+                })
+                .forget_lifetime();
+            self.egui_renderer
+                .render(&mut rpass, paint_jobs, screen_desc);
+        }
+        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let padded_row = (width * 4).div_ceil(align) * align;
+        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("psoxide3-frame-capture"),
+            size: u64::from(padded_row) * u64::from(height),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        encoder.copy_texture_to_buffer(
+            texture.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded_row),
+                    rows_per_image: Some(height),
+                },
+            },
+            size,
+        );
+        PendingCapture {
+            buffer,
+            width,
+            height,
+            padded_row,
+        }
+    }
+
+    /// Map the capture buffer (blocking: a capture is a debug request, not a
+    /// per-frame cost) and return tightly packed RGBA8.
+    fn read_frame_capture(
+        &self,
+        capture: PendingCapture,
+        pixels_per_point: f32,
+    ) -> Option<CapturedFrame> {
+        let slice = capture.buffer.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |result| {
+            let _ = tx.send(result);
+        });
+        let _ = self.device.poll(wgpu::Maintain::Wait);
+        rx.recv().ok()?.ok()?;
+        let bgra = matches!(
+            self.config.format,
+            wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb
+        );
+        let row_bytes = capture.width as usize * 4;
+        let mut rgba = Vec::with_capacity(row_bytes * capture.height as usize);
+        {
+            let data = slice.get_mapped_range();
+            for row in data.chunks(capture.padded_row as usize) {
+                for px in row[..row_bytes].chunks_exact(4) {
+                    if bgra {
+                        rgba.extend_from_slice(&[px[2], px[1], px[0], 255]);
+                    } else {
+                        rgba.extend_from_slice(&[px[0], px[1], px[2], 255]);
+                    }
+                }
+            }
+        }
+        capture.buffer.unmap();
+        Some(CapturedFrame {
+            rgba,
+            width: capture.width,
+            height: capture.height,
+            pixels_per_point,
+        })
     }
 }
 

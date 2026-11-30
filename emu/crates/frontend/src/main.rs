@@ -1328,6 +1328,11 @@ impl ApplicationHandler for Shell {
                 #[cfg(all(feature = "mcp", not(target_arch = "wasm32")))]
                 if let Some(bridge) = self.mcp.as_mut() {
                     bridge.drain(&mut self.state);
+                    // One queued input frame per paint; keep painting while
+                    // the queue holds more.
+                    if bridge.pump_ui(gfx) {
+                        gfx.window.request_redraw();
+                    }
                 }
 
                 let profile_start = Instant::now();
