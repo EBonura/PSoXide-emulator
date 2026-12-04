@@ -3318,7 +3318,7 @@ impl Bus {
         }
         let total_words = mdec_dma_word_count(ch.block_control, ch.channel_control);
         let descending = (ch.channel_control >> 1) & 1 != 0;
-        let start = ch.base & 0x001f_fffc;
+        let start = ch.base & (crate::ram::MASK & !3);
         let end = u64::from(start) + u64::from(total_words) * 4;
         if !descending && end <= self.ram.len() as u64 {
             // The usual transfer: an ascending run inside RAM, handed over in place.
@@ -3357,7 +3357,7 @@ impl Bus {
         }
         let total_words = mdec_dma_word_count(ch.block_control, ch.channel_control);
         let descending = (ch.channel_control >> 1) & 1 != 0;
-        let start = ch.base & 0x001f_fffc;
+        let start = ch.base & (crate::ram::MASK & !3);
         if !descending {
             // The usual transfer: ascending, so the words land in RAM as one
             // run (two when it wraps past the end of RAM).
@@ -3558,7 +3558,7 @@ impl Bus {
         } else {
             requested_words
         };
-        let mut addr = ch.base & 0x001f_fffc;
+        let mut addr = ch.base & (crate::ram::MASK & !3);
         let step: u32 = if (ch.channel_control >> 1) & 1 != 0 {
             0xffff_fffcu32
         } else {
@@ -3649,7 +3649,7 @@ impl Bus {
         self.gpu.note_dma_transfer_started();
         if sync_mode == 2 && self.gpu.experimental_dma_fifo_enabled() {
             self.experimental_gpu_list = Some(ExperimentalGpuList {
-                address: self.dma.channels[2].base & 0x001f_fffc,
+                address: self.dma.channels[2].base & (crate::ram::MASK & !3),
                 next: 0,
                 remaining: 0,
                 word: 0,
@@ -3677,7 +3677,7 @@ impl Bus {
     fn dma_gpu_block(&mut self, to_device: bool) -> u32 {
         self.gpu_dma_wait = 0;
         let ch = self.dma.channels[2];
-        let mut addr = ch.base & 0x001f_fffc;
+        let mut addr = ch.base & (crate::ram::MASK & !3);
         let bcr = ch.block_control;
         let block_size = bcr & 0xffff;
         // A block count of 0 is 65,536 blocks, not none (hwtest v2.1).
@@ -3741,7 +3741,7 @@ impl Bus {
 
     fn dma_gpu_manual(&mut self, to_device: bool) -> u32 {
         let ch = self.dma.channels[2];
-        let mut addr = ch.base & 0x001f_fffc;
+        let mut addr = ch.base & (crate::ram::MASK & !3);
         let total_words = dma_count_16(ch.block_control & 0xffff);
         let upload_active = to_device && self.gpu.vram_upload_active();
         let step = if (ch.channel_control >> 1) & 1 != 0 {
@@ -4050,13 +4050,13 @@ impl Bus {
             self.scheduler
                 .schedule(crate::scheduler::EventSlot::GpuDma, self.cycles, 1);
         } else {
-            list.address = list.next & 0x001f_fffc;
+            list.address = list.next & (crate::ram::MASK & !3);
             list.need_header = true;
         }
     }
 
     fn dma_gpu_linked_list(&mut self) -> u32 {
-        let mut addr = self.dma.channels[2].base & 0x001f_fffc;
+        let mut addr = self.dma.channels[2].base & (crate::ram::MASK & !3);
         let transfer = self.gpu_linked_list_transfer;
         self.gpu_linked_list_transfer = self.gpu_linked_list_transfer.wrapping_add(1);
         // Count traversed headers and payload words, then apply the captured
@@ -7707,6 +7707,31 @@ mod tests {
         // value before the following read observes the clear state.
         bus.tick(3);
         assert_eq!(bus.dma.channels[6].channel_control, 0x0000_0002);
+    }
+
+    #[test]
+    fn dma_base_above_two_mib_follows_the_build_ram_size() {
+        let mut bus = Bus::new(synthetic_bios()).unwrap();
+        bus.dma.dpcr = 1 << (6 * 4 + 3);
+        // OTC writes its first link word at `base`. 0x0020_0010 is just past
+        // retail RAM: it wraps to 0x10 there, and lands in place on a devkit
+        // build with 8 MiB.
+        bus.dma.channels[6].base = 0x0020_0010;
+        bus.dma.channels[6].block_control = 4;
+        bus.dma.channels[6].channel_control = 0x1100_0002;
+
+        bus.run_dma_channel(6);
+
+        let landed = if crate::ram::SIZE > 0x0020_0010 {
+            0x0020_0010
+        } else {
+            0x10
+        };
+        let other = if landed == 0x10 { 0x0020_0010 } else { 0x10 };
+        assert_eq!(read_ram_u32(&bus.ram[..], landed), 0x0020_000c);
+        if other < bus.ram.len() as u32 {
+            assert_eq!(read_ram_u32(&bus.ram[..], other), 0);
+        }
     }
 
     #[test]

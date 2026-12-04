@@ -191,7 +191,10 @@ impl Bus {
         } else {
             busy.trailing_zeros() as usize
         };
-        let word = read_ram_u32(&self.ram[..], self.dma.channels[ch].base & 0x001f_fffc);
+        let word = read_ram_u32(
+            &self.ram[..],
+            self.dma.channels[ch].base & (crate::ram::MASK & !3),
+        );
         if self.cc_dma_hits <= WARN_PRINT_LIMIT {
             eprintln!("[cc-dma] injecting DMA{ch} word {word:#010x} as the next bus fetch");
         }

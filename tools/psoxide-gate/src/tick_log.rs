@@ -115,7 +115,7 @@ impl TickLog {
                 Place::Addr(a) => *a,
                 Place::Symbol { name, offset } => symbols.resolve(name)?.wrapping_add(*offset),
             };
-            addrs.push((addr & 0x1f_ffff) as usize);
+            addrs.push((addr & emulator_core::ram::MASK) as usize);
             head.push(',');
             head.push_str(&w.name);
         }
