@@ -773,6 +773,7 @@ impl Step {
             self.wait_until.is_some(),
             self.checkpoint.is_some() || !self.asserts.is_empty(),
             self.card.is_some() || self.tape.is_some(),
+            self.room.is_some(),
         ];
         if kinds.iter().filter(|k| **k).count() == 0 {
             return Err("step does nothing (needs press/lstick/rstick, wait, wait_until, checkpoint, assert, block or body)".into());
@@ -1156,6 +1157,17 @@ mod tests {
         let j: Journey = toml::from_str(text).map_err(|e| e.to_string())?;
         j.validate()?;
         Ok(j)
+    }
+
+    #[test]
+    fn a_room_step_is_bare_and_needs_a_retry() {
+        let ok = "name = 'w'\n[retry]\nper_room = 3\ntotal = 6\n[retry.fail]\nkind = 'expr'\nexpr = 'u32(D) > 0'\n[[step]]\nroom = 'r1'\n[[step]]\nwait = 1\n";
+        assert!(parse(ok).is_ok(), "{:?}", parse(ok).err());
+        assert!(parse("name = 'w'\n[[step]]\nroom = 'r1'\n").unwrap_err().contains("retry"));
+        let busy = "name = 'w'\n[retry]\nper_room = 1\ntotal = 1\n[[step]]\nroom = 'r1'\nwait = 2\n";
+        assert!(parse(busy).unwrap_err().contains("room step"));
+        let zero = "name = 'w'\n[retry]\nper_room = 0\ntotal = 1\n[[step]]\nwait = 2\n";
+        assert!(parse(zero).is_err());
     }
 
     #[test]
