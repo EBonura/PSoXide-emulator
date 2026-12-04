@@ -2579,6 +2579,8 @@ mod tests {
             loops: Vec::new(),
             digest: Default::default(),
             hw_captured: false,
+            room: None,
+            retries: Vec::new(),
         };
         run.checkpoint(0, &j.steps[0]);
         run.groups.remove(0).checks
