@@ -66,6 +66,25 @@ struct PadSet {
     right: [u8; 2],
 }
 
+/// A machine `Machine::save` kept, for `Machine::restore`.
+pub struct Saved {
+    state: Vec<u8>,
+    pub ticks: u64,
+    history: usize,
+    kon_events: usize,
+    kon_seen: [u32; 24],
+    pc_samples: usize,
+    pending_pads: [Option<PadSet>; 2],
+    seen_starts: u64,
+    at_poll: bool,
+    open_tick: Option<OpenTick>,
+    deadline: u64,
+    period: u64,
+    last_display: (u16, u16),
+    last_shape: Option<(u16, u16)>,
+    last_bytes: Vec<u8>,
+}
+
 /// A tick `advance` has started and not finished.
 #[derive(Clone, Copy, Debug)]
 struct OpenTick {
@@ -304,6 +323,88 @@ impl Machine {
             last_bytes: Vec::new(),
             scratch_bytes: Vec::new(),
         }
+    }
+
+    /// Save the machine for a room retry: the emulator as a save state, and the gate's own
+    /// bookkeeping beside it. The tick log, the fetch trace and the card features are not part
+    /// of it (a journey with retries uses none of them across a room).
+    pub fn save(&self) -> Result<Saved, String> {
+        let state = psoxide_settings::savestate::SaveStateV1::new(
+            emulator_core::EmulatorStateRef {
+                cpu: &self.cpu,
+                bus: &self.bus,
+            },
+            "gate-retry",
+            self.ticks,
+        )
+        .to_bytes()
+        .map_err(|e| format!("save state: {e}"))?;
+        Ok(Saved {
+            state,
+            ticks: self.ticks,
+            history: self.history.len(),
+            kon_events: self.kon_events.len(),
+            kon_seen: self.kon_seen,
+            pc_samples: self.pc_samples.len(),
+            pending_pads: self.pending_pads,
+            seen_starts: self.seen_starts,
+            at_poll: self.at_poll,
+            open_tick: self.open_tick,
+            deadline: self.deadline,
+            period: self.period,
+            last_display: self.last_display,
+            last_shape: self.last_shape,
+            last_bytes: self.last_bytes.clone(),
+        })
+    }
+
+    /// Put the machine back where `save` found it. The BIOS and the disc are this machine's
+    /// own, and the memory cards stay as they stand: a card is the game's file, not a part of
+    /// the state, as when the frontend loads a state.
+    pub fn restore(&mut self, saved: &Saved) -> Result<(), String> {
+        let bytes = &saved.state;
+        // A `Bus` is decoded on the stack in large pieces: the frontend loads a state on a
+        // thread with a big stack for the same reason.
+        let loaded = std::thread::scope(|scope| {
+            std::thread::Builder::new()
+                .stack_size(64 * 1024 * 1024)
+                .spawn_scoped(scope, || {
+                    psoxide_settings::savestate::SaveStateV1::<emulator_core::EmulatorState>::from_bytes(bytes)
+                })
+                .map_err(|e| format!("restore thread: {e}"))?
+                .join()
+                .map_err(|_| "restore thread panicked".to_string())?
+                .map_err(|e| format!("restore state: {e}"))
+        })?;
+        let mut payload = loaded.payload;
+        let card1 = self.bus.sio0().port1().memcard().map(|c| c.as_bytes().to_vec());
+        let card2 = self.bus.sio0().port2().memcard().map(|c| c.as_bytes().to_vec());
+        payload.bus.restore_excluded_from(&mut self.bus);
+        if let Some(bytes) = card1 {
+            payload.bus.attach_memcard_port1(bytes);
+        }
+        if let Some(bytes) = card2 {
+            payload.bus.attach_memcard_port2(bytes);
+        }
+        self.cpu = payload.cpu;
+        self.bus = payload.bus;
+        #[cfg(feature = "native-jit")]
+        let _ = psoxide_jit::install_tier(&mut self.cpu);
+        self.ticks = saved.ticks;
+        self.history.truncate(saved.history);
+        self.kon_events.truncate(saved.kon_events);
+        self.kon_seen = saved.kon_seen;
+        self.pc_samples.truncate(saved.pc_samples);
+        self.pending_pads = saved.pending_pads;
+        self.seen_starts = saved.seen_starts;
+        self.at_poll = saved.at_poll;
+        self.open_tick = saved.open_tick;
+        self.deadline = saved.deadline;
+        self.period = saved.period;
+        self.last_display = saved.last_display;
+        self.last_shape = saved.last_shape;
+        self.last_bytes.clone_from(&saved.last_bytes);
+        Ok(())
     }
 
     /// Set one port's pad for the next tick: face/shoulder/d-pad bits plus sticks as
