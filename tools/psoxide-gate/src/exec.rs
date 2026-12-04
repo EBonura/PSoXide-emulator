@@ -1392,12 +1392,13 @@ impl<'a> Run<'a> {
         room.tries += 1;
         self.retries.push(format!("{}:{cause}@{tick}", room.name));
         let line = format!(
-            "RETRY {} {cause} at tick {tick} (try {} of {} for the room, {} of {} for the journey): {first}",
+            "RETRY {} {cause} at tick {tick} (try {} of {} for the room, {} of {} for the journey, after {} ticks of rest): {first}",
             room.name,
             room.tries,
             retry.per_room,
             self.retries.len(),
-            retry.total
+            retry.total,
+            retry.rest * u64::from(room.tries)
         );
         eprintln!("[gate] {line}");
         self.notes.push(line);
@@ -1409,7 +1410,12 @@ impl<'a> Run<'a> {
         self.deadlines = Deadlines::new();
         self.expired = None;
         let next = room.next;
+        let rest = retry.rest * u64::from(room.tries);
         self.room = Some(room);
+        if rest > 0 {
+            self.settle()?;
+            self.ticks(rest)?;
+        }
         Ok(next)
     }
 

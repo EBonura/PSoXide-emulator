@@ -63,7 +63,7 @@ pub struct Journey {
 /// Room retries for a bot that plays the game. A `room` step takes a save state; when a later
 /// step fails (a wait or loop that times out, a loop out of iterations) or `fail` turns true,
 /// the gate restores that state and plays the room's steps again, at most `per_room` times for
-/// one room and `total` times in the whole journey. A room out of retries fails as it would
+/// one room and `total` times in the whole journey, each try after a longer `rest`. A room out of retries fails as it would
 /// without them. Every retry is printed and named in the summary, so a pass that needed one
 /// says so. The machine runs on from the restored state with the same steps, so a retry is as
 /// deterministic as the run around it.
@@ -72,6 +72,11 @@ pub struct Journey {
 pub struct Retry {
     pub per_room: u32,
     pub total: u32,
+    /// Ticks of rest before a replay, times the try (try 2 rests twice as long). The machine is
+    /// deterministic: a room played again from the same state the same way fails the same way,
+    /// so each try starts a little later against the room's own clock.
+    #[serde(default)]
+    pub rest: u64,
     /// Condition checked every tick while a room is armed: the room failed (a death).
     #[serde(default)]
     pub fail: Option<Assert>,
