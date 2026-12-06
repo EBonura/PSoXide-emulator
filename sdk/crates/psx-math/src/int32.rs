@@ -78,7 +78,7 @@ pub fn isqrt_i32(value: i32) -> i32 {
 
 /// Exact floor square root across the complete unsigned 32-bit domain.
 #[inline]
-pub fn isqrt_u32(mut value: u32) -> u32 {
+pub const fn isqrt_u32(mut value: u32) -> u32 {
     let mut root = 0u32;
     let mut bit = 1u32 << 30;
     while bit > value {

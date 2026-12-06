@@ -5,7 +5,7 @@
 //! model. These tests build a small blob by hand, decode it, and confirm that
 //! truncation and damaged tables are rejected rather than trusted.
 
-use psx_asset::hma1::{Affine, Model};
+use psx_asset::hma1::{Affine, Model, CLIP_PACKED};
 
 const N_BONES: usize = 2;
 /// Segments of the keyed rate-0 track: keys at five source frames.
@@ -19,6 +19,7 @@ fn put_u16(out: &mut Vec<u8>, v: u16) {
 struct Layout {
     parents: usize,
     clip_table: usize,
+    flags: usize,
     segments: usize,
     rot_key_bytes: usize,
     /// One past the last byte any position can read.
@@ -29,6 +30,14 @@ struct Layout {
 /// on rate 0 and the bind translation; bone 1 is its child with a single
 /// 8-bit rotation key and a per-clip translation.
 fn build_blob() -> (Vec<u8>, Layout) {
+    build_blob_keys(false)
+}
+
+/// [`build_blob`] with bone 0's rotation keys in the packed form (mode bit 7):
+/// the same values, fields of 3, 3, 0 and 0 bits, keys 6 bits apart.
+/// `rot_key_bytes` then points at the low byte of its width word, and the
+/// clip carries [`CLIP_PACKED`].
+fn build_blob_keys(packed: bool) -> (Vec<u8>, Layout) {
     let mut out = Vec::new();
     put_u16(&mut out, N_BONES as u16);
     put_u16(&mut out, 1); // clips
@@ -47,7 +56,8 @@ fn build_blob() -> (Vec<u8>, Layout) {
 
     // clip header: n_int, flags, qfmt, seg[7], factor_q15[7]
     put_u16(&mut out, SEGMENTS);
-    out.extend_from_slice(&[0, 3]);
+    let flags = out.len();
+    out.extend_from_slice(&[if packed { CLIP_PACKED } else { 0 }, 3]);
     let segments = out.len();
     put_u16(&mut out, SEGMENTS);
     for _ in 1..7 {
@@ -58,7 +68,7 @@ fn build_blob() -> (Vec<u8>, Layout) {
     }
     // modes: rotation rate in bits 0..2 (7 = one key), translation code in
     // bits 3..5 (7 = bind, 6 = one per-clip value), bit 6 = 12-bit keys
-    out.extend_from_slice(&[7 << 3, 7 | (6 << 3)]);
+    out.extend_from_slice(&[(7 << 3) | if packed { 0x80 } else { 0 }, 7 | (6 << 3)]);
     while out.len() % 2 != 0 {
         out.push(0);
     }
@@ -66,9 +76,18 @@ fn build_blob() -> (Vec<u8>, Layout) {
     // bone 0: i8 base, key bytes, pad, then SEGMENTS + 1 two-byte keys
     out.extend_from_slice(&[0, 0, 0, 127]);
     let rot_key_bytes = out.len();
-    out.extend_from_slice(&[2, 0]);
-    for k in 0..=SEGMENTS {
-        out.extend_from_slice(&[k as u8 * 0x11, 0x00]);
+    if packed {
+        out.extend_from_slice(&[0x33, 0]);
+        let mut bits = 0u64;
+        for k in 0..=SEGMENTS as u64 {
+            bits |= (k | k << 3) << (6 * k);
+        }
+        out.extend_from_slice(&bits.to_le_bytes()[..4]);
+    } else {
+        out.extend_from_slice(&[2, 0]);
+        for k in 0..=SEGMENTS {
+            out.extend_from_slice(&[k as u8 * 0x11, 0x00]);
+        }
     }
     let keyed_end = out.len();
     // bone 1: one 8-bit key (identity), then a per-clip translation
@@ -86,6 +105,7 @@ fn build_blob() -> (Vec<u8>, Layout) {
         Layout {
             parents,
             clip_table,
+            flags,
             segments,
             rot_key_bytes,
             last_read,
@@ -201,4 +221,83 @@ fn every_key_byte_count_is_either_rejected_or_decodes_without_overflow() {
     }
     // The two-byte blob itself is among the accepted counts.
     assert!(accepted >= 1);
+}
+
+#[test]
+fn packed_keys_decode_like_range_reduced_keys() {
+    let plain = new(build_blob().0).expect("well-formed blob");
+    let packed = new(build_blob_keys(true).0).expect("well-formed packed blob");
+    let (mut a, mut b) = ([Affine::ZERO; N_BONES], [Affine::ZERO; N_BONES]);
+    for pos in 0..=(SEGMENTS as u32 + 2) * 256 {
+        plain.decode(0, pos, &mut a);
+        packed.decode(0, pos, &mut b);
+        for k in 0..N_BONES {
+            assert_eq!(a[k].r, b[k].r, "pos {pos} bone {k}");
+            assert_eq!(a[k].t, b[k].t, "pos {pos} bone {k}");
+        }
+    }
+}
+
+#[test]
+fn packed_keys_are_rejected_when_too_wide_or_cut_short() {
+    let (blob, at) = build_blob_keys(true);
+    assert!(new(blob[..at.last_read].to_vec()).is_some());
+    for cut in [at.last_read - 1, at.rot_key_bytes + 4, at.rot_key_bytes + 1] {
+        assert!(new(blob[..cut].to_vec()).is_none(), "cut at {cut}");
+    }
+    // An 8-bit key field wider than 8 bits, and fields past one word.
+    for widths in [0x0009u16, 0x8888, 0x0f0f] {
+        let mut wide = blob.clone();
+        wide[at.rot_key_bytes..at.rot_key_bytes + 2].copy_from_slice(&widths.to_le_bytes());
+        assert!(new(wide).is_none(), "widths {widths:#x}");
+    }
+    for i in 0..blob.len() {
+        for v in [0u8, 1, 0x7f, 0x80, 0xfe, 0xff] {
+            let mut damaged = blob.clone();
+            damaged[i] = v;
+            if let Some(model) = new(damaged) {
+                let mut out = [Affine::ZERO; N_BONES];
+                for pos in [0, 255, 4 * 256, 5 * 256] {
+                    model.decode(0, pos, &mut out);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn only_a_flagged_clip_may_hold_packed_keys() {
+    let (mut blob, at) = build_blob_keys(true);
+    blob[at.flags] &= !CLIP_PACKED;
+    assert!(new(blob).is_none());
+}
+
+#[test]
+fn a_flagged_clip_may_not_hold_range_reduced_keys() {
+    // The cooker packs every keyed 8-bit rotation of a flagged clip, so the
+    // flagged decoder has no range-reduced path and the check refuses one.
+    let (mut plain, at) = build_blob();
+    plain[at.flags] |= CLIP_PACKED;
+    assert!(new(plain).is_none());
+}
+
+/// `blob` copied `skip` bytes into a leaked halfword buffer (an even address).
+fn at_offset(blob: &[u8], skip: usize) -> &'static [u8] {
+    let words: &'static mut [u16] = Box::leak(vec![0u16; blob.len() / 2 + 2].into_boxed_slice());
+    // SAFETY: the same memory, viewed as bytes.
+    let bytes = unsafe {
+        core::slice::from_raw_parts_mut(words.as_mut_ptr().cast::<u8>(), words.len() * 2)
+    };
+    bytes[skip..skip + blob.len()].copy_from_slice(blob);
+    &bytes[skip..skip + blob.len()]
+}
+
+#[test]
+fn a_packed_clip_needs_an_even_address() {
+    let (blob, _) = build_blob_keys(true);
+    assert!(Model::new(at_offset(&blob, 0)).is_some());
+    assert!(Model::new(at_offset(&blob, 1)).is_none());
+    // An unpacked clip may sit anywhere, as before.
+    let (plain, _) = build_blob();
+    assert!(Model::new(at_offset(&plain, 1)).is_some());
 }

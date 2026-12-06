@@ -89,6 +89,7 @@ pub mod int32;
 pub mod sincos;
 pub mod wide;
 pub mod wide_div;
+pub mod le;
 
 // Re-export the most common symbols at the crate root so users
 // can `use psx_math::{sin_q12, cos_q12}` without reaching through
