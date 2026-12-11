@@ -520,7 +520,10 @@ impl Journey {
             if r.per_room == 0 || r.total == 0 {
                 return Err("retry needs per_room and total of at least 1".into());
             }
-            if r.fail.as_ref().is_some_and(|f| f.kind != "expr" && f.kind != "ram") {
+            if r.fail
+                .as_ref()
+                .is_some_and(|f| f.kind != "expr" && f.kind != "ram")
+            {
                 return Err("retry.fail must be a ram or expr condition".into());
             }
         } else if self.steps.iter().any(|s| s.room.is_some()) {
@@ -1168,8 +1171,11 @@ mod tests {
     fn a_room_step_is_bare_and_needs_a_retry() {
         let ok = "name = 'w'\n[retry]\nper_room = 3\ntotal = 6\n[retry.fail]\nkind = 'expr'\nexpr = 'u32(D) > 0'\n[[step]]\nroom = 'r1'\n[[step]]\nwait = 1\n";
         assert!(parse(ok).is_ok(), "{:?}", parse(ok).err());
-        assert!(parse("name = 'w'\n[[step]]\nroom = 'r1'\n").unwrap_err().contains("retry"));
-        let busy = "name = 'w'\n[retry]\nper_room = 1\ntotal = 1\n[[step]]\nroom = 'r1'\nwait = 2\n";
+        assert!(parse("name = 'w'\n[[step]]\nroom = 'r1'\n")
+            .unwrap_err()
+            .contains("retry"));
+        let busy =
+            "name = 'w'\n[retry]\nper_room = 1\ntotal = 1\n[[step]]\nroom = 'r1'\nwait = 2\n";
         assert!(parse(busy).unwrap_err().contains("room step"));
         let zero = "name = 'w'\n[retry]\nper_room = 0\ntotal = 1\n[[step]]\nwait = 2\n";
         assert!(parse(zero).is_err());

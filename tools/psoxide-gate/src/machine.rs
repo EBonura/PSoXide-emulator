@@ -377,8 +377,18 @@ impl Machine {
                 .map_err(|e| format!("restore state: {e}"))
         })?;
         let mut payload = loaded.payload;
-        let card1 = self.bus.sio0().port1().memcard().map(|c| c.as_bytes().to_vec());
-        let card2 = self.bus.sio0().port2().memcard().map(|c| c.as_bytes().to_vec());
+        let card1 = self
+            .bus
+            .sio0()
+            .port1()
+            .memcard()
+            .map(|c| c.as_bytes().to_vec());
+        let card2 = self
+            .bus
+            .sio0()
+            .port2()
+            .memcard()
+            .map(|c| c.as_bytes().to_vec());
         payload.bus.restore_excluded_from(&mut self.bus);
         if let Some(bytes) = card1 {
             payload.bus.attach_memcard_port1(bytes);

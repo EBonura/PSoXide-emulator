@@ -1339,7 +1339,9 @@ impl<'a> Run<'a> {
             || self.m.tick_log.is_some();
         if unsupported {
             if !self.notes.iter().any(|n| n.starts_with("room retries off")) {
-                self.notes.push("room retries off: this run records what a restore cannot take back".into());
+                self.notes.push(
+                    "room retries off: this run records what a restore cannot take back".into(),
+                );
             }
             self.room = None;
             return Ok(());
