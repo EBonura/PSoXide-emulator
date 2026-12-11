@@ -108,7 +108,8 @@ impl Receipt {
     pub fn of(result: &JourneyResult, key: &Key) -> Option<Receipt> {
         let gp0_1f = result.gp0_irq_commands?;
         let cd_ack = result.cd_ack_hits()?;
-        if !result.passed() || result.abort.is_some() {
+        // A pass that needed a room retry is not kept: the next run shows its retries again.
+        if !result.passed() || result.abort.is_some() || !result.facts.retries.is_empty() {
             return None;
         }
         let unix_secs = std::time::SystemTime::now()

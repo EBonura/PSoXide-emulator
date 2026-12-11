@@ -172,6 +172,8 @@ pub struct RunFacts {
     /// request bits never rise, so `mdec-req=hidden` reads the same status; `None` when not
     /// counted.
     pub mdec_command_writes: Option<u64>,
+    /// Room retries (`Journey::retry`), each `room:cause@tick`, in order.
+    pub retries: Vec<String>,
 }
 
 impl JourneyResult {
@@ -222,6 +224,13 @@ impl JourneyResult {
         ));
         if let Some(n) = self.gp0_irq_commands {
             s.push_str(&format!(" | GP0(1Fh) {n}"));
+        }
+        if !self.facts.retries.is_empty() {
+            s.push_str(&format!(
+                " | retries {}: {}",
+                self.facts.retries.len(),
+                self.facts.retries.join(", ")
+            ));
         }
         if let Some(a) = &self.abort {
             s.push_str(&format!(" | ABORTED: {a}"));
@@ -548,7 +557,28 @@ struct Run<'a> {
     digest: crate::behaviour::RunDigest,
     /// A hardware-renderer frame was captured.
     hw_captured: bool,
+    /// The room a retry goes back to (`Journey::retry`).
+    room: Option<Room>,
+    /// Room retries so far, `room:cause@tick`.
+    retries: Vec<String>,
 }
+
+/// What a `room` step kept: the machine, and the report as it stood, so a retry leaves no
+/// trace of the failed try but its line.
+struct Room {
+    name: String,
+    /// The step the room's replay starts at.
+    next: usize,
+    saved: crate::machine::Saved,
+    tries: u32,
+    groups: usize,
+    loops: Vec<LoopStat>,
+    shots: std::collections::BTreeMap<String, Img>,
+    digest: crate::behaviour::RunDigest,
+}
+
+/// How `tick_guard` says that `retry.fail` turned true.
+const ROOM_FAILED: &str = "room failed: retry.fail holds";
 
 /// Where a step sits: its report name, how to say it in a message, and the loop site it counts
 /// under. A top-level step is `step 7`; a step in iteration 3 of that loop is `step 7.i3.2`.
@@ -587,6 +617,7 @@ fn tag(step: &Step) -> String {
 }
 
 /// What the report says of one loop site (a loop step, wherever it was reached from).
+#[derive(Clone)]
 struct LoopStat {
     site: String,
     limit: u64,
@@ -856,6 +887,8 @@ fn run_journey_inner(journey: &Journey, opts: &RunOptions) -> JourneyResult {
         loops: Vec::new(),
         digest: Default::default(),
         hw_captured: false,
+        room: None,
+        retries: Vec::new(),
     };
     run.m.release_pads();
     result.abort = run.play().err();
@@ -886,6 +919,7 @@ fn run_journey_inner(journey: &Journey, opts: &RunOptions) -> JourneyResult {
     result.conformance = Some(hits);
     result.facts.areas = Some(crate::behaviour::Touched::of(&run.m.bus, run.hw_captured).areas());
     result.facts.digest = Some(std::mem::take(&mut run.digest).finish(run.m.ticks));
+    result.facts.retries = std::mem::take(&mut run.retries);
     result.groups = run.groups;
     result.wall = start.elapsed();
     result
@@ -1175,6 +1209,13 @@ impl<'a> Run<'a> {
                 self.journey.max_ticks
             ));
         }
+        if self.room.is_some() {
+            if let Some(fail) = self.journey.retry.as_ref().and_then(|r| r.fail.as_ref()) {
+                if self.eval_wait(fail, false).0 {
+                    return Err(format!("{ROOM_FAILED} at tick {}", self.m.ticks));
+                }
+            }
+        }
         Ok(())
     }
 
@@ -1252,7 +1293,8 @@ impl<'a> Run<'a> {
 
     fn play(&mut self) -> Result<(), String> {
         let journey: &'a Journey = self.journey;
-        for (i, step) in journey.steps.iter().enumerate() {
+        let mut i = 0;
+        while let Some(step) = journey.steps.get(i) {
             if let Some(log) = self.m.tick_log.as_mut() {
                 log.set_step(i as u64 + 1);
             }
@@ -1267,9 +1309,114 @@ impl<'a> Run<'a> {
                         .unwrap_or("")
                 );
             }
-            self.run_step(&At::top(i, step), Some(i), step)?;
+            if let Some(name) = &step.room {
+                self.enter_room(i, name)?;
+                i += 1;
+                continue;
+            }
+            if step.card.is_some() || step.tape.is_some() {
+                // A reboot or a tape is not something a room can take back.
+                self.room = None;
+            }
+            match self.run_step(&At::top(i, step), Some(i), step) {
+                Ok(()) => i += 1,
+                Err(e) => i = self.retry_room(e)?,
+            }
         }
         self.settle()
+    }
+
+    /// A `room` step: keep the machine and the report as they stand, for `retry_room`. A run
+    /// that records what a restore cannot take back (hardware frames, the pixel tracer, a card
+    /// fault, a fetch trace or a tick log) plays without retries.
+    fn enter_room(&mut self, i: usize, name: &str) -> Result<(), String> {
+        let unsupported = self.hw.is_some()
+            || self.trace.is_some()
+            || self.m.card_observer.is_some()
+            || self.m.cut.is_some()
+            || self.m.irq_injection.is_some()
+            || self.m.fetch_trace.is_some()
+            || self.m.tick_log.is_some();
+        if unsupported {
+            if !self.notes.iter().any(|n| n.starts_with("room retries off")) {
+                self.notes.push("room retries off: this run records what a restore cannot take back".into());
+            }
+            self.room = None;
+            return Ok(());
+        }
+        let saved = self.m.save()?;
+        if self.opts.verbose {
+            eprintln!("[gate] tick {:>6} room {name} saved", self.m.ticks);
+        }
+        self.room = Some(Room {
+            name: name.to_string(),
+            next: i + 1,
+            saved,
+            tries: 0,
+            groups: self.groups.len(),
+            loops: self.loops.clone(),
+            shots: self.shots.clone(),
+            digest: self.digest.clone(),
+        });
+        Ok(())
+    }
+
+    /// A top-level step failed with `e`: go back to the room and return the step to play
+    /// next, or return `e` when there is no room or it has no retries left.
+    fn retry_room(&mut self, e: String) -> Result<usize, String> {
+        let (Some(retry), Some(mut room)) = (self.journey.retry.clone(), self.room.take()) else {
+            return Err(e);
+        };
+        let cause = if e.starts_with(ROOM_FAILED) {
+            "death"
+        } else if e.contains("timed out") || e.contains("timeout") {
+            "timeout"
+        } else {
+            "failed"
+        };
+        let tick = self.m.ticks;
+        let first = e.lines().next().unwrap_or("");
+        if room.tries >= retry.per_room || self.retries.len() as u32 >= retry.total {
+            let line = format!(
+                "RETRY {} {cause} at tick {tick}: no retries left ({} of {} for the room, {} of {} for the journey)",
+                room.name,
+                room.tries,
+                retry.per_room,
+                self.retries.len(),
+                retry.total
+            );
+            eprintln!("[gate] {line}");
+            self.notes.push(line);
+            return Err(e);
+        }
+        room.tries += 1;
+        self.retries.push(format!("{}:{cause}@{tick}", room.name));
+        let line = format!(
+            "RETRY {} {cause} at tick {tick} (try {} of {} for the room, {} of {} for the journey, after {} ticks of rest): {first}",
+            room.name,
+            room.tries,
+            retry.per_room,
+            self.retries.len(),
+            retry.total,
+            retry.rest * u64::from(room.tries)
+        );
+        eprintln!("[gate] {line}");
+        self.notes.push(line);
+        self.m.restore(&room.saved)?;
+        self.groups.truncate(room.groups);
+        self.loops.clone_from(&room.loops);
+        self.shots.clone_from(&room.shots);
+        self.digest = room.digest.clone();
+        self.deadlines = Deadlines::new();
+        self.expired = None;
+        let next = room.next;
+        let rest = retry.rest * u64::from(room.tries);
+        self.room = Some(room);
+        if rest > 0 {
+            self.settle()?;
+            self.ticks(rest)?;
+        }
+        Ok(next)
     }
 
     /// One step. `top` is its index when it is a top-level step, the only place card actions,
@@ -2438,6 +2585,8 @@ mod tests {
             loops: Vec::new(),
             digest: Default::default(),
             hw_captured: false,
+            room: None,
+            retries: Vec::new(),
         };
         run.checkpoint(0, &j.steps[0]);
         run.groups.remove(0).checks

@@ -55,6 +55,31 @@ pub struct Journey {
     pub blocks: Vec<Block>,
     #[serde(default, rename = "step")]
     pub steps: Vec<Step>,
+    /// Retry a room instead of failing: see `Retry`. Absent, a failed step ends the journey.
+    #[serde(default)]
+    pub retry: Option<Retry>,
+}
+
+/// Room retries for a bot that plays the game. A `room` step takes a save state; when a later
+/// step fails (a wait or loop that times out, a loop out of iterations) or `fail` turns true,
+/// the gate restores that state and plays the room's steps again, at most `per_room` times for
+/// one room and `total` times in the whole journey, each try after a longer `rest`. A room out of retries fails as it would
+/// without them. Every retry is printed and named in the summary, so a pass that needed one
+/// says so. The machine runs on from the restored state with the same steps, so a retry is as
+/// deterministic as the run around it.
+#[derive(Debug, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
+pub struct Retry {
+    pub per_room: u32,
+    pub total: u32,
+    /// Ticks of rest before a replay, times the try (try 2 rests twice as long). The machine is
+    /// deterministic: a room played again from the same state the same way fails the same way,
+    /// so each try starts a little later against the room's own clock.
+    #[serde(default)]
+    pub rest: u64,
+    /// Condition checked every tick while a room is armed: the room failed (a death).
+    #[serde(default)]
+    pub fail: Option<Assert>,
 }
 
 /// A named, reusable list of steps (`[[block]]` with `[[block.step]]`).
@@ -212,6 +237,10 @@ pub struct Step {
     /// Snapshot, persisted reboot, or bounded byte-triggered power_cut.
     #[serde(default)]
     pub card: Option<CardAction>,
+    /// Room entry for `Journey::retry`: save the machine here, under this name. A top-level
+    /// step with nothing else in it; it costs no ticks.
+    #[serde(default)]
+    pub room: Option<String>,
 
     // ---- input ----
     /// Buttons held together: cross circle square triangle start select up
@@ -487,6 +516,16 @@ impl Journey {
         if uses_port2 && self.pad2 == Pad2Mode::None {
             return Err("a step drives port 2 but the journey has no `pad2`".into());
         }
+        if let Some(r) = &self.retry {
+            if r.per_room == 0 || r.total == 0 {
+                return Err("retry needs per_room and total of at least 1".into());
+            }
+            if r.fail.as_ref().is_some_and(|f| f.kind != "expr" && f.kind != "ram") {
+                return Err("retry.fail must be a ram or expr condition".into());
+            }
+        } else if self.steps.iter().any(|s| s.room.is_some()) {
+            return Err("a room step needs the journey's `retry`".into());
+        }
         let mut seen = std::collections::BTreeSet::new();
         for (i, step) in self.steps.iter().enumerate() {
             let at = format!(
@@ -686,6 +725,28 @@ impl Step {
     /// `in_body`: the step repeats inside a loop body or a block, where a checkpoint (one golden
     /// per name), an assert, a card action and a tape cannot sit.
     fn validate(&self, in_body: bool) -> Result<(), String> {
+        if let Some(room) = &self.room {
+            if in_body {
+                return Err("a room step cannot sit in a loop body or block".into());
+            }
+            let busy = self.card.is_some()
+                || self.tape.is_some()
+                || self.has_input()
+                || self.sync.is_some()
+                || self.hold.is_some()
+                || self.hold_until.is_some()
+                || self.wait.is_some()
+                || self.repeat.is_some()
+                || self.wait_until.is_some()
+                || self.is_composite()
+                || self.when.is_some()
+                || self.until.is_some()
+                || self.checkpoint.is_some()
+                || !self.asserts.is_empty();
+            if busy || room.is_empty() {
+                return Err("a room step takes only `label` and a non-empty `room`".into());
+            }
+        }
         if in_body
             && (self.checkpoint.is_some()
                 || !self.asserts.is_empty()
@@ -717,6 +778,7 @@ impl Step {
             self.wait_until.is_some(),
             self.checkpoint.is_some() || !self.asserts.is_empty(),
             self.card.is_some() || self.tape.is_some(),
+            self.room.is_some(),
         ];
         if kinds.iter().filter(|k| **k).count() == 0 {
             return Err("step does nothing (needs press/lstick/rstick, wait, wait_until, checkpoint, assert, block or body)".into());
@@ -1100,6 +1162,17 @@ mod tests {
         let j: Journey = toml::from_str(text).map_err(|e| e.to_string())?;
         j.validate()?;
         Ok(j)
+    }
+
+    #[test]
+    fn a_room_step_is_bare_and_needs_a_retry() {
+        let ok = "name = 'w'\n[retry]\nper_room = 3\ntotal = 6\n[retry.fail]\nkind = 'expr'\nexpr = 'u32(D) > 0'\n[[step]]\nroom = 'r1'\n[[step]]\nwait = 1\n";
+        assert!(parse(ok).is_ok(), "{:?}", parse(ok).err());
+        assert!(parse("name = 'w'\n[[step]]\nroom = 'r1'\n").unwrap_err().contains("retry"));
+        let busy = "name = 'w'\n[retry]\nper_room = 1\ntotal = 1\n[[step]]\nroom = 'r1'\nwait = 2\n";
+        assert!(parse(busy).unwrap_err().contains("room step"));
+        let zero = "name = 'w'\n[retry]\nper_room = 0\ntotal = 1\n[[step]]\nwait = 2\n";
+        assert!(parse(zero).is_err());
     }
 
     #[test]
