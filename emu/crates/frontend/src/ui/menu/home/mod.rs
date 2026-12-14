@@ -2775,7 +2775,7 @@ impl HomeState {
                 }
             };
             let max_w = match align {
-                Align2::LEFT_TOP => (w - tx - 24.0 * u).max(120.0 * u),
+                Align2::LEFT_TOP => (lay.safe.right() - tx - 24.0 * u).max(120.0 * u),
                 _ => (w - 40.0 * u).min(720.0 * u),
             };
             let top = below + 12.0 * u;
