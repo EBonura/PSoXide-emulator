@@ -8,8 +8,8 @@ use crate::ui::menu::{MenuAction, MenuInput, MenuItem, MenuState, TouchSliderKin
 use crate::ui::momentum::scroll_by_wheel;
 
 /// The games on the public demo disc, with the small picture each shows on the home screen.
-/// The count is the one the welcome pages and the home line give ("seven").
-pub(super) const DISC_GAMES: [(&str, Option<&[u8]>); 7] = [
+/// The count is the one the welcome pages and the home line give ("nine").
+pub(super) const DISC_GAMES: [(&str, Option<&[u8]>); 9] = [
     (
         "PSoXide Arcade",
         Some(include_bytes!(
@@ -34,19 +34,15 @@ pub(super) const DISC_GAMES: [(&str, Option<&[u8]>); 7] = [
             "../../../../../../../assets/home/disc/voxide.png"
         )),
     ),
+    ("Splat Demo", None),
     (
         "Quake (shareware)",
         Some(include_bytes!(
             "../../../../../../../assets/home/disc/quake.png"
         )),
     ),
-    (
-        "Cortex Ignition",
-        Some(include_bytes!(
-            "../../../../../../../assets/home/disc/cortex.png"
-        )),
-    ),
-    // On the disc, but without a picture on the home screen.
+    ("360X", None),
+    ("QD Up", None),
     ("PSXcel", None),
 ];
 
@@ -65,7 +61,7 @@ pub(super) const WELCOME: [WelcomePage; 3] = [
             "A PlayStation, on your computer"
         },
         body: &[
-            "PSoXide is a free PlayStation emulator. It comes with a built-in demo disc: seven homebrew games and demos made for the original PlayStation, from arcade classics to Shareware Quake.",
+            "PSoXide is a free PlayStation emulator. It comes with a built-in demo disc: nine homebrew games and demos made for the original PlayStation, from arcade classics to Shareware Quake.",
             "It is independent and not affiliated with Sony.",
         ],
         links: &[],

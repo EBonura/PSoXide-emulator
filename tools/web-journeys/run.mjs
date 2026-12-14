@@ -1199,12 +1199,14 @@ async function journeyMenus(label, urlFor) {
     let s = await page.ux();
     if (s.panel !== "none") { await page.tapKey("Escape"); await sleep(300); }
     await page.click(1012, 17);
-    // Controls is a section of the shell now: the game pauses and the shell opens on it.
+    // The toolbar opens Quick Controls. Its last focus stop is Full controller settings.
+    await page.waitFor("Quick Controls pauses the game", (x) => !x.running && !x.menu_open, 4000);
+    await page.shot(`-quick-controls`);
+    for (let i = 0; i < 4; i++) await page.tapKey("ArrowDown");
+    await page.tapKey("Enter");
     await page.waitFor("the Controls section", (x) => x.panel === "controls" && x.home.page === "Controls" && x.menu_open, 4000);
     await page.tapKey("Escape");
-    await page.waitFor("Home", (x) => x.panel === "none" && x.home.page === "Home", 4000);
-    await page.tapKey("Escape");
-    await page.waitFor("resumed", (x) => x.running && !x.menu_open, 4000);
+    await page.waitFor("resumed", (x) => x.running && !x.menu_open && x.panel === "none", 4000);
   });
   await step("toolbar: pause stops the guest and play resumes it", async () => {
     let s = await page.ux();
@@ -2337,12 +2339,12 @@ async function journeyHome(label, urlFor, size) {
     const u = await page.ux();
     return u.touch ? `the touch controller is drawn on the home screen: ${JSON.stringify(u.touch.ui)}` : true;
   });
-  await step("what is on the disc is in view without a tap: seven chips under the title, clear of the button and the safe area", async () => {
+  await step("what is on the disc is in view without a tap: nine chips under the title, clear of the button and the safe area", async () => {
     const u = await page.ux();
     const c = u.home.contents;
     if (!c) return "no contents row on the demo disc's page";
     const [x0, y0, x1, y1, n, style] = c;
-    if (n !== 7) return `${n} chips, the disc has seven games`;
+    if (n !== 9) return `${n} chips, the disc has nine games`;
     // A phone held upright at 393x852 shows chips (two rows) even with the countdown up, not a wrapped list.
     if (size.w === 393 && size.h === 852 && style > 1) return `the contents are a plain list (style ${style}), not chips`;
     const [l, t, r, b] = insetsFor(size);
@@ -3959,6 +3961,9 @@ async function journeySlots(label, urlFor, size) {
   await page.addInit(SILENT);
   await page.goto(urlFor());
   await bootDemo(page, size);
+  // The first lit image is a fading studio logo. Save on the carousel,
+  // after the splash, so a valid fade to black cannot satisfy the input.
+  await page.waitFor("the carousel after the splash", (s) => s.running && s.cpu_tick >= 125000000 && s.display_lit > 100, 120000);
   const gameId = (await page.ux()).loaded_id;
   const slots = async () => (await page.ux()).slots;
   const hit = async (name) => {

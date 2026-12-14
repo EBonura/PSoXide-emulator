@@ -1347,8 +1347,8 @@ impl HomeState {
                 kind: CoverKind::Demo,
                 title: "PSoXide Demo Disc".into(),
                 line: match disc.version {
-                    Some((major, minor)) => format!("Seven games and demos · v{major}.{minor}"),
-                    None => "Seven games and demos".into(),
+                    Some((major, minor)) => format!("Nine games and demos · v{major}.{minor}"),
+                    None => "Nine games and demos".into(),
                 },
                 action: MenuAction::LaunchGame(item.id.clone()),
                 button: "Start disc",
@@ -1447,7 +1447,7 @@ impl HomeState {
             out.push(CaseItem {
                 kind: CoverKind::Demo,
                 title: "PSoXide Demo Disc".into(),
-                line: "Seven games and demos".into(),
+                line: "Nine games and demos".into(),
                 action: MenuAction::StartDemoDisc,
                 button: "Start disc",
                 cover_key: None,
