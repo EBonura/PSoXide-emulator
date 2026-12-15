@@ -6,7 +6,6 @@
       "revision": "31c3149b755790ad37fd4ead132c66cd2821c9f3",
       "paths": [
         "sdk/Cargo.toml",
-        "sdk/crates/psx-asset",
         "sdk/crates/psx-gpu",
         "sdk/crates/psx-gte",
         "sdk/crates/psx-gte-core",
@@ -23,8 +22,17 @@
         "sdk/examples/hello-tri",
         "crates/psx-hw",
         "crates/psx-iso",
-        "crates/psx-trace",
-        "crates/psxed-format"
+        "crates/psx-trace"
+      ],
+      "vendored": true
+    },
+    "packed_keys": {
+      "repository": "EBonura/PSoXide",
+      "revision": "a12dc0addf92dc8d9717114c4b89e4fe4acd4ac9",
+      "paths": [
+        "sdk/crates/psx-asset",
+        "crates/psxed-format",
+        "sdk/crates/psx-math/src/le.rs"
       ],
       "vendored": true
     }

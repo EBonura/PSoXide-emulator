@@ -79,18 +79,19 @@ running) and Settings.
 The nine SDK crates and four shared crates the emulator links, plus the six
 SDK example sources its menu lists, are vendored (committed) under `sdk/` and
 `crates/`, so a plain clone builds without a
-download step. `components.lock.json` pins the SDK revision they were exported
-from and lists the vendored paths. Do SDK development in the SDK repository,
+download step. `components.lock.json` pins the SDK paths by revision.
+The packed animation decoder, editor format and little-endian readers come
+from the packed-keys revision. The refresh exposes those readers and makes
+the base math crate's square root callable in constant expressions. Do SDK development in the SDK repository,
 change the pinned revision, then run `make refresh-sdk` to re-export and stage
 the copies; `make check-sdk` fails when the committed copies differ from the pin
 and runs in CI. To export from a local clone instead of GitHub:
 
 ```sh
-make refresh-sdk COMPONENTS_ARGS="--source sdk=/path/to/PSoXide"
+make refresh-sdk COMPONENTS_ARGS="--source sdk=/path/to/PSoXide --source packed_keys=/path/to/PSoXide"
 ```
 
-This uses committed content at the pinned revision, not the checkout's working
-files. `sdk/Cargo.toml` is the SDK workspace manifest with its member list cut
+Both exports read the commits recorded in the lock file. `sdk/Cargo.toml` is the SDK workspace manifest with its member list cut
 to the vendored crates. Emulator verification cannot substitute for
 original-console validation of SDK or game behavior.
 

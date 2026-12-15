@@ -14,7 +14,7 @@ COMPONENTS := $(SDK_TOOLS)/bin/psoxide-components
 XTASK      := $(SDK_TOOLS)/bin/xtask
 # The vendored paths are the lock's "paths" list.
 VENDORED   := $(shell sed -n '/"paths": *\[/,/\]/p' "$(CURDIR)/components.lock.json" | grep -o '"[^"]*/[^"]*"' | tr -d '"')
-# Extra psoxide-components / material-audit flags, e.g. COMPONENTS_ARGS="--source sdk=/path/to/PSoXide".
+# Local export needs both sources. See README.md.
 COMPONENTS_ARGS     ?=
 MATERIAL_AUDIT_ARGS ?=
 SDK_GIT    := https://github.com/EBonura/PSoXide
@@ -116,6 +116,13 @@ refresh-sdk:
 	@for name in $$(sed -n 's|^ *"crates/\(.*\)",$$|\1|p' sdk/Cargo.toml); do \
 		[ -d "sdk/crates/$$name" ] || sed -i.bak "\|^ *\"crates/$$name\",$$|d" sdk/Cargo.toml; \
 	done; rm -f sdk/Cargo.toml.bak .components-receipt.json
+	# The packed track decoder needs le and a constant square root. Keep the
+	# other math code on the emulator's base revision until the pins converge.
+	@set -e; cd sdk/crates/psx-math/src; \
+	  awk '{print} /^pub mod wide_div;$$/ {print "pub mod le;"}' lib.rs > lib.rs.new; \
+	  mv lib.rs.new lib.rs; \
+	  sed 's/^pub fn isqrt_u32(/pub const fn isqrt_u32(/' int32.rs > int32.rs.new; \
+	  mv int32.rs.new int32.rs
 	git add -- $(VENDORED)
 
 # Fails when the committed copies differ from the pinned revision (CI runs it).
