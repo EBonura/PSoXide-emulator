@@ -3105,10 +3105,7 @@ mod tests {
         }
     }
 
-    /// Sprite-shaped textured quads (top-left, top-right, bottom-left,
-    /// bottom-right, flat tint) are drawn by the CPU with its own four-edge
-    /// Q12 walk, not two planes; stretched, shrunk and flipped, they land on
-    /// the CPU's texels pixel for pixel.
+    /// Stretched, shrunk and flipped quads must sample the CPU texels exactly.
     #[test]
     fn axis_aligned_textured_quads_match_the_cpu_walker() {
         let Some(mut renderer) = headless_renderer() else {

@@ -352,7 +352,7 @@ impl Translator {
                 ),
                 GpuEvent::TexQuad { v, uv, .. } => {
                     let uv = uv.map(|t| (i32::from(t.0), i32::from(t.1)));
-                    // The CPU draws a flat sprite-ordered quad as one walk.
+                    // A shared UV walk also proves agreement on the diagonal.
                     axis_quad_words(*v, uv).is_some()
                         || quad_attributes_coplanar(*v, None, Some(uv))
                 }
@@ -1192,12 +1192,7 @@ fn attribute_planes(
     Some(planes)
 }
 
-/// The constants of the CPU's axis-aligned textured quad walk
-/// (`Gpu::rasterize_axis_aligned_textured_quad`): a flat textured quad whose
-/// vertices run top-left, top-right, bottom-left, bottom-right is not two
-/// planes but a four-edge walk, Q12 per row: each row's left and right UV
-/// are `start + row * step`, and the pixels between them step by the row's
-/// span divided by the width (truncated). Packed for `AXIS_UV` as
+/// Pack a sprite walk only when both triangle planes agree. Packed for `AXIS_UV` as
 /// `[left, top, width, left_u0, left_v0, right_u0, right_v0, d_left_u,
 /// d_left_v, d_right_u, d_right_v]`, all as i32 words. `None` when the quad
 /// does not take that path (or has no area, where the CPU draws nothing).
@@ -1211,7 +1206,7 @@ fn axis_quad_words(v: [(i32, i32); 4], uv: [(i32, i32); 4]) -> Option<[[u32; 4];
     let (left, right) = (x0.min(x1), x0.max(x1));
     let (top, bottom) = (y0.min(y1), y0.max(y1));
     let (width, height) = (right - left, bottom - top);
-    if width <= 0 || height <= 0 {
+    if width <= 0 || !crate::primitive::shared_uv_plane(height, uv) {
         return None;
     }
     let (top_a, bottom_a, top_b, bottom_b) = if y0 <= y1 {

@@ -39,7 +39,8 @@ pub const AREAS: [(&str, u32); 15] = [
     ("mister", 1),
     ("strict", 1),
     // 2: span-drawn polygon triangles cover host samples at scales above 1.
-    ("hw", 2),
+    // 3: Sprite rows share UVs only when both hardware triangle planes agree.
+    ("hw", 3),
 ];
 
 /// Version of the journey language: what the gate makes of a journey file (steps, conditions,

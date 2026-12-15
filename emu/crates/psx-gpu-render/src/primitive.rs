@@ -563,14 +563,7 @@ impl ShadedTexTri {
 /// is `pos_u + col * delta_u >> 12`. Attributes use Q12 gradients
 /// seeded at the pixel centre (+0.5), matching silicon.
 ///
-/// The CPU dispatches this via the fast path when a textured quad's
-/// vertices form an axis-aligned rectangle (`v0.y == v1.y &&
-/// v2.y == v3.y && v0.x == v2.x && v1.x == v3.x`). The submitted
-/// vertical edge order may still be mirrored; commercial titles use that for
-/// the P2 VS portrait. Triangle splits produce different pixels for
-/// non-affine UV layouts (the diagonal `v3.uv = v1.uv + v2.uv -
-/// v0.uv` affine condition often fails on V), so for parity we have
-/// to match the bilinear math here.
+/// The row shader is valid only when both hardware triangles share a Q12 plane.
 ///
 /// WGSL counterpart in `shaders/tex_quad_bilinear.wgsl`.
 #[repr(C)]
@@ -593,6 +586,19 @@ pub struct TexQuadBilinear {
     pub clut_y: u32,
     pub tint: u32,
     pub flags: u32,
+}
+
+/// Opposite vertical edges must have equal steps. Truncating the step
+/// must still reach the other triangle's anchor exactly, including flips.
+pub(crate) fn shared_uv_plane(height: i32, uv: [(i32, i32); 4]) -> bool {
+    let [a, b, c, d] = uv;
+    let du = c.0 - a.0;
+    let dv = c.1 - a.1;
+    height > 0
+        && d.0 - b.0 == du
+        && d.1 - b.1 == dv
+        && (du << 12) % height == 0
+        && (dv << 12) % height == 0
 }
 
 impl TexQuadBilinear {
@@ -771,6 +777,16 @@ mod tests {
     fn tex_quad_bilinear_struct_is_16_byte_aligned() {
         assert_eq!(std::mem::size_of::<TexQuadBilinear>() % 16, 0);
         assert_eq!(std::mem::size_of::<TexQuadBilinear>(), 64);
+    }
+
+    #[test]
+    fn only_exact_vertical_uv_steps_can_share_rows() {
+        let uv = [(0, 0), (32, 0), (0, 32), (32, 32)];
+        assert!(shared_uv_plane(64, uv));
+        assert!(!shared_uv_plane(192, uv));
+        assert!(!shared_uv_plane(0, uv));
+        assert!(shared_uv_plane(64, [uv[3], uv[2], uv[1], uv[0]]));
+        assert!(!shared_uv_plane(64, [uv[0], uv[1], uv[2], (31, 32)]));
     }
 
     #[test]

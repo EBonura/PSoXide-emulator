@@ -1133,11 +1133,7 @@ impl Rasterizer {
     /// drawing-state -- matches the CPU `Gpu::fill_rect`. Caller is
     /// responsible for the 16-pixel x/w masking; `Fill::new` does
     /// it for you.
-    /// Dispatch one axis-aligned textured quad with bilinear UV
-    /// interpolation. The host has already verified the geometry
-    /// is axis-aligned via `TexQuadBilinear::is_axis_aligned`.
-    /// Matches the CPU rasterizer's `rasterize_axis_aligned_textured_quad`
-    /// fast path byte-for-byte.
+    /// Draw full rows only if the two hardware UV planes agree.
     pub fn dispatch_tex_quad_bilinear(
         &self,
         vram: &VramGpu,
@@ -1152,6 +1148,31 @@ impl Rasterizer {
         let h = (quad.v2[1] - quad.v0[1]).abs();
         if w <= 0 || h <= 0 {
             return false;
+        }
+        let vertices = [quad.v0, quad.v1, quad.v2, quad.v3];
+        let packed = [quad.uv0, quad.uv1, quad.uv2, quad.uv3];
+        let uv = packed.map(|t| ((t & 255) as i32, ((t >> 8) & 255) as i32));
+        if !crate::primitive::shared_uv_plane(h, uv) {
+            let mut drew = false;
+            for [a, b, c] in [[1, 3, 2], [0, 1, 2]] {
+                let tri = TexTri {
+                    v0: vertices[a],
+                    v1: vertices[b],
+                    v2: vertices[c],
+                    bbox_min: [quad.v0[0].min(quad.v3[0]), quad.v0[1].min(quad.v3[1])],
+                    bbox_max: [quad.v0[0].max(quad.v3[0]), quad.v0[1].max(quad.v3[1])],
+                    uv0: packed[a],
+                    uv1: packed[b],
+                    uv2: packed[c],
+                    clut_x: quad.clut_x,
+                    clut_y: quad.clut_y,
+                    flags: quad.flags,
+                    tint: quad.tint,
+                    _pad: [0; 3],
+                };
+                drew |= self.dispatch_tex_tri_scanline(vram, &tri, tpage, area);
+            }
+            return drew;
         }
         self.queue
             .write_buffer(&self.tex_quad_bilinear_uniform, 0, bytemuck::bytes_of(quad));

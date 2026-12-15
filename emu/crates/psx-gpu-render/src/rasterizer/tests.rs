@@ -1231,16 +1231,7 @@ fn shaded_tex_tri_scanline_15bpp_is_bit_exact() {
     );
 }
 
-/// Commercial portrait regression. The CPU's
-/// `rasterize_axis_aligned_textured_quad` fast path uses bilinear
-/// UV interpolation; the original GPU replay split the quad into
-/// two barycentric triangles, which produced different pixels
-/// when the V channel wasn't affine across the four corners
-/// (UV3.v != UV1.v + UV2.v - UV0.v). Now the replay detects
-/// axis-aligned + non-affine quads and dispatches the dedicated
-/// `tex_quad_bilinear` shader. This test pins that path with the
-/// exact UV layout from the divergent packet (cmd #9032
-/// in the boot trace).
+/// The non-affine UVs of packet 9032 require independent triangular planes.
 #[test]
 fn tex_quad_bilinear_non_affine_uvs_match_cpu() {
     // Destination quad in the top-left of VRAM; texture parked
@@ -1330,7 +1321,7 @@ fn tex_quad_bilinear_non_affine_uvs_match_cpu() {
     }
     assert!(
         diffs.is_empty(),
-        "tex-quad bilinear should match CPU's axis-aligned fast path. \
+        "textured quad should match the CPU triangles. \
              {} diffs (first ≤16 shown):\n{}",
         diffs.len(),
         diffs

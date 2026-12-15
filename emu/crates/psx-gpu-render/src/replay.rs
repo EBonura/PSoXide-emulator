@@ -292,12 +292,7 @@ impl ComputeBackend {
         let tint = decode_tint(cmd & 0x00ff_ffff);
         let (flags, mode) = self.tex_flags_and_mode(cmd);
 
-        // Phase C bug fix: when the quad is axis-aligned the CPU
-        // rasterizer skips the triangle split and runs a bilinear
-        // UV walk over all four corners. Triangle-split + bary
-        // interpolation produces different pixels for non-affine
-        // UV layouts (commercial character draws hit this). Mirror
-        // the CPU's fast path here so VRAM stays in sync.
+        // The dispatcher checks both UV planes before combining the rows.
         if TexQuadBilinear::is_axis_aligned(v[0], v[1], v[2], v[3]) {
             let q = TexQuadBilinear::new(
                 v[0], v[1], v[2], v[3], uv[0], uv[1], uv[2], uv[3], clut.0, clut.1, tint, flags,
