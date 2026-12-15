@@ -427,7 +427,7 @@ mod tests {
         .areas();
         assert!(busy.contains(&"cd=1".to_string()));
         assert!(busy.contains(&"mdec=1".to_string()));
-        assert!(busy.contains(&"hw=2".to_string()));
+        assert!(busy.contains(&"hw=3".to_string()));
         assert!(!busy.iter().any(|a| a.starts_with("spu=")));
     }
 
