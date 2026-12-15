@@ -34,17 +34,20 @@ use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+#[cfg(target_os = "macos")]
 #[repr(C)]
 struct RusageInfoV4 {
     uuid: [u8; 16],
     counters: [u64; 40],
 }
 
+#[cfg(target_os = "macos")]
 extern "C" {
     fn proc_pid_rusage(pid: i32, flavor: i32, buffer: *mut RusageInfoV4) -> i32;
 }
 
 /// (instructions, cycles) retired so far by another process, all threads.
+#[cfg(target_os = "macos")]
 fn host_counters(pid: u32) -> (u64, u64) {
     let mut info = RusageInfoV4 {
         uuid: [0; 16],
@@ -55,6 +58,12 @@ fn host_counters(pid: u32) -> (u64, u64) {
         return (0, 0);
     }
     (info.counters[29], info.counters[30])
+}
+
+// proc_pid_rusage is specific to macOS. The runner still reports its CPU time.
+#[cfg(not(target_os = "macos"))]
+fn host_counters(_pid: u32) -> (u64, u64) {
+    (0, 0)
 }
 
 struct Game {
@@ -264,16 +273,19 @@ fn run_duckstation(bin: &Path, g: &Game, cpu: &str) -> Result<Run, String> {
     }
     let (m, e) = (mark.ok_or("no mark")?, end.ok_or("no end")?);
     let frames = e.0 - m.0;
-    let gcycles = (e.2 .1 - m.2 .1) as f64 * 1e-9;
+    // The child can exit before the end sample. Do not treat a failed
+    // read as a counter wrap or turn zero cycles into a synthetic rate.
+    let gcycles = e.2 .1.saturating_sub(m.2 .1) as f64 * 1e-9;
     Ok(Run {
-        kinsn_frame: (e.2 .0 - m.2 .0) as f64 * 1e-3 / frames,
+        kinsn_frame: e.2 .0.saturating_sub(m.2 .0) as f64 * 1e-3 / frames,
         fps_cpu: frames / (e.1 - m.1),
-        fps_gcycle: frames / gcycles.max(1e-9),
+        fps_gcycle: if gcycles > 0.0 { frames / gcycles } else { 0.0 },
         ..Run::default()
     })
 }
 
-fn median(v: &mut [f64]) -> f64 {
+fn median(v: &mut Vec<f64>) -> f64 {
+    v.retain(|x| x.is_finite() && *x > 0.0);
     v.sort_by(|a, b| a.partial_cmp(b).unwrap());
     if v.is_empty() {
         return f64::NAN;
@@ -498,6 +510,10 @@ fn main() {
                             1 => cell.gcycle,
                             _ => cell.kinsn,
                         };
+                        if !v.is_finite() {
+                            md.push_str(" |");
+                            continue;
+                        }
                         md.push_str(&format!(" {v:.1} |"));
                         let e = geo.entry(c.as_str()).or_insert((0.0, 0));
                         e.0 += v.ln();
@@ -544,4 +560,10 @@ fn main() {
         println!("EXACTNESS FAILURE");
         std::process::exit(1);
     }
+}
+
+#[test]
+fn missing_counters_do_not_contribute_to_the_median() {
+    assert!(median(&mut vec![0.0, f64::NAN]).is_nan());
+    assert_eq!(median(&mut vec![0.0, 10.0, 16.0]), 13.0);
 }
