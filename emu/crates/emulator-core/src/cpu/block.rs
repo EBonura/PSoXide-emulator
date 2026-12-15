@@ -1771,6 +1771,12 @@ impl Cpu {
         } else {
             let _ = self.execute(word, b.pc, delay, bus);
         }
+        // Device accesses here bypass execute_fetched. Capture the issuing PC
+        // before a later single step can claim this store's conformance hit.
+        #[cfg(feature = "conformance")]
+        if bus.conformance_wants_pc() {
+            bus.attribute_conformance(b.pc);
+        }
         self.executing_in_branch_delay = false;
         b.now = bus.cycles();
         b.synced = b.now;
@@ -2074,6 +2080,64 @@ mod tests {
         cpu.set_block_cache_enabled(blocks);
         cpu.seed_from_exe(0x8001_0000, 0, Some(0x801f_ff00));
         (cpu, bus)
+    }
+
+    #[cfg(feature = "conformance")]
+    #[test]
+    fn batch_attributes_the_gpu_command_to_its_store() {
+        use crate::conformance::Rule;
+        use psx_hw::gpu::gp0;
+
+        for dma in [false, true] {
+            for blocks in [false, true] {
+                let (mut cpu, mut bus) = machine(blocks);
+                if dma {
+                    let words = gp0::DRAW_DONE_SEQUENCE;
+                    bus.write32(0x1000, (words.len() as u32) << 24 | 0x00ff_ffff);
+                    for (index, word) in words.into_iter().enumerate() {
+                        bus.write32(0x1004 + index as u32 * 4, word);
+                    }
+                    bus.write32(0x1f80_1814, 0x0400_0002); // DMA to GP0
+                    bus.write32(0x1f80_10f0, 0x0765_4b21); // enable channel 2
+                    bus.write32(0x1f80_10a0, 0x1000);
+                    cpu.gprs[8] = 0x1f80_10a8;
+                    cpu.gprs[9] = 0x0100_0401;
+                } else {
+                    cpu.gprs[8] = crate::gpu::GP0_ADDR;
+                    cpu.gprs[9] = gp0::REQUEST_IRQ;
+                }
+                // Let a batch run past the store before returning to single steps.
+                for n in 0..16 {
+                    bus.write32(0x8001_0000 + n * 4, 0);
+                }
+                bus.write32(0x8001_0008, i(0x2b, 8, 9, 0));
+                // Warm the code cache with a RAM store, then use the same SW for MMIO.
+                let port = cpu.gprs[8];
+                cpu.gprs[8] = 0x8002_0000;
+                for _ in 0..16 {
+                    cpu.step(&mut bus).unwrap();
+                }
+                cpu.pc = 0x8001_0000;
+                cpu.gprs[8] = port;
+                let (ran, result) = cpu.run(&mut bus, 16, u64::MAX, |_| false);
+                result.unwrap();
+                assert_eq!(ran, 16);
+                bus.add_cycles(4096);
+                let report = bus.conformance_report();
+                let gpu = report
+                    .findings
+                    .iter()
+                    .find(|f| f.rule == Rule::GpuIrqCommand)
+                    .unwrap();
+                assert_eq!(gpu.hits, if dma { 4 } else { 1 });
+                assert_eq!(
+                    gpu.first_pc,
+                    Some(0x8001_0008),
+                    "dma={dma}, blocks={blocks}"
+                );
+                assert!(!bus.conformance_wants_pc());
+            }
+        }
     }
 
     /// `Cpu::run` from decoded blocks, in chunks of every size, leaves the
