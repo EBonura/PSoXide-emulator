@@ -14,4 +14,8 @@ jobs:
       - run: make material-audit
       - run: cargo fmt --all -- --check
       - run: make check
-      - run: cargo test --locked --workspace
+      - run: cargo test --locked --workspace --exclude psx-gpu-render
+      # Vulkan tests each create a headless device. Run them one at a time
+      # so the log identifies the active test if the software driver exits.
+      - name: Test the Vulkan renderer
+        run: cargo test --locked -p psx-gpu-render -- --test-threads=1 --nocapture
