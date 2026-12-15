@@ -15,10 +15,8 @@
 //! back through GPUREAD, so it moves only if a rasterised pixel does. The
 //! full digest adds the draw-timing histograms, the work counters, the busy
 //! credit and the status word, so it also moves with every timing charge.
-//! The pixel digests were recorded from the rasteriser as of 8f6091c and
-//! have not changed since. The full digests were last re-pinned when the
-//! texture page, CLUT reload and texel depth charges were added: the pixel
-//! digests stayed put, which is what showed that change to be timing only.
+//! Both digests for a, b and tracer were verified with the textured quad
+//! shortcut disabled, using two triangles for every flat textured quad.
 //!
 //! On a mismatch, set `PSOXIDE_RASTER_STRESS_TRACE=<dir>` to write every
 //! checkpoint digest to `<dir>/<name>.txt`; comparing that file against one
@@ -595,15 +593,15 @@ fn run_case(name: &str, seed: u64, commands: usize, setup: impl FnOnce(&mut Gpu)
 #[test]
 fn raster_stress_random_primitives_a() {
     let (d, px) = run_case("a", 0x5eed_0001, 150_000, |_| {});
-    assert_eq!(px, 0xaf04_9ca1_4f64_1b2f, "raster stress a pixels changed");
-    assert_eq!(d, 0x022c_84be_3ec6_b2cd, "raster stress a digest changed");
+    assert_eq!(px, 0x7b5f_34e5_9ae5_1169, "raster stress a pixels changed");
+    assert_eq!(d, 0x6923_666c_a40a_6e24, "raster stress a digest changed");
 }
 
 #[test]
 fn raster_stress_random_primitives_b() {
     let (d, px) = run_case("b", 0x5eed_0002, 150_000, |_| {});
-    assert_eq!(px, 0x9e15_e646_d06c_cfaf, "raster stress b pixels changed");
-    assert_eq!(d, 0xa2e0_f735_81c6_ee55, "raster stress b digest changed");
+    assert_eq!(px, 0xd6d0_970e_8aa0_fde5, "raster stress b pixels changed");
+    assert_eq!(d, 0x0b12_718d_f5c9_719d, "raster stress b digest changed");
 }
 
 #[test]
@@ -612,11 +610,11 @@ fn raster_stress_pixel_tracer() {
         gpu.enable_pixel_tracer()
     });
     assert_eq!(
-        px, 0x6273_78f0_3793_5f55,
+        px, 0xe5e6_b2a1_cee7_5a7f,
         "raster stress tracer pixels changed"
     );
     assert_eq!(
-        d, 0x5af9_26df_85d6_a268,
+        d, 0xc10d_f453_90e6_cfc8,
         "raster stress tracer digest changed"
     );
 }

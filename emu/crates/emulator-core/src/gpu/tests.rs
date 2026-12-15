@@ -1,3 +1,4 @@
+use super::blend::modulate_tint_dithered;
 use super::*;
 
 #[test]
@@ -2173,6 +2174,58 @@ fn axis_aligned_textured_quad_draws_bottom_to_top_order() {
     assert_eq!(gpu.vram.get_pixel(1, 0), 0x1001);
     assert_eq!(gpu.vram.get_pixel(0, 3), 0x1030);
     assert_eq!(gpu.vram.get_pixel(1, 3), 0x1031);
+}
+
+#[test]
+fn flat_textured_rectangles_match_the_two_hardware_triangles() {
+    // A 32-texel glow projected to 192 pixels truncates its Q12 slope.
+    // The second triangle anchors at the opposite end of the left edge.
+    for (w, h, uv3) in [
+        (192, 192, (32, 32)),
+        (110, 110, (32, 32)),
+        (100, 64, (32, 32)),
+        (96, 64, (29, 31)),
+    ] {
+        for (x, y) in [(0, 0), (w, 0), (0, h), (w, h)] {
+            let mut quad = Gpu::new();
+            let mut split = Gpu::new();
+            for gpu in [&mut quad, &mut split] {
+                let page = prepare_opaque_15bpp_texture(gpu);
+                gpu.apply_primitive_tpage((page as u32) << 16);
+                for v in 0..=32 {
+                    for u in 0..=32 {
+                        gpu.vram.set_pixel(u, 256 + v, 1 + v * 33 + u);
+                    }
+                }
+            }
+            let [a, b, c, d] = [(x, y), (w - x, y), (x, h - y), (w - x, h - y)];
+            let [p, q, r, s] = [(0, 0), (32, 0), (0, 32), uv3];
+            let packet = [
+                0x2d00_0000,
+                pack_test_vertex(a.0 as i16, a.1 as i16),
+                0,
+                pack_test_vertex(b.0 as i16, b.1 as i16),
+                pack_test_uv(32, 0, 0x110),
+                pack_test_vertex(c.0 as i16, c.1 as i16),
+                pack_test_uv(0, 32, 0),
+                pack_test_vertex(d.0 as i16, d.1 as i16),
+                pack_test_uv(s.0 as u8, s.1 as u8, 0),
+            ];
+            for word in packet {
+                quad.write32(GP0_ADDR, word);
+            }
+            split.rasterize_textured_triangle(b, d, c, q, s, r, 0, false, RAW_TEXTURE_TINT);
+            split.rasterize_textured_triangle(a, b, c, p, q, r, 0, false, RAW_TEXTURE_TINT);
+            let mismatches = quad
+                .vram
+                .words()
+                .iter()
+                .zip(split.vram.words())
+                .filter(|(l, r)| l != r)
+                .count();
+            assert_eq!(mismatches, 0, "{w}x{h} from ({x},{y}), final UV {s:?}");
+        }
+    }
 }
 
 #[test]

@@ -35,8 +35,8 @@ mod status;
 
 pub use blend::BlendMode;
 use blend::{
-    blend_pixel, dither_rgb, modulate_tint, modulate_tint_dithered, prim_blend_mode,
-    prim_is_semi_trans, rgb24_to_bgr15, split_tint, RAW_TEXTURE_TINT,
+    blend_pixel, dither_rgb, modulate_tint, prim_blend_mode, prim_is_semi_trans, rgb24_to_bgr15,
+    split_tint, RAW_TEXTURE_TINT,
 };
 use irq_quirk::IrqQuirk;
 pub use irq_quirk::IrqQuirkStats;
@@ -4164,12 +4164,8 @@ impl Gpu {
         );
     }
 
-    /// Fast path for the common 2D-sprite case: a flat textured quad
-    /// whose vertex order is top-left, top-right, bottom-left,
-    /// bottom-right. It is rendered with a four-edge scanline walker, not by
-    /// splitting the primitive into two triangles; the row-wide UV
-    /// interpolation removes diagonal sampling seams in BIOS text and
-    /// loading-screen sprites (gate-pinned).
+    /// Draw full rows only when both hardware triangles sample the same
+    /// UV plane after gradient truncation and draw order is unobservable.
     #[allow(clippy::too_many_arguments)]
     fn rasterize_axis_aligned_textured_quad(
         &mut self,
@@ -4194,6 +4190,8 @@ impl Gpu {
         if triangle_exceeds_hw_extent(v1, v3, v2) || triangle_exceeds_hw_extent(v0, v1, v2) {
             return true;
         }
+        // The palette is latched even if clipping discards both triangles.
+        self.update_clut_if_needed(clut_word);
         let x0 = v0.0;
         let x1 = v1.0;
         let y0 = v0.1;
@@ -4220,12 +4218,6 @@ impl Gpu {
             return true;
         }
 
-        self.update_clut_if_needed(clut_word);
-        let tpage_mode = self.tex_blend_mode;
-        // Same per-primitive dither rule as the textured-triangle
-        // path: flat-tint (non-raw) textured prims are dithered when
-        // GP0 0xE1 bit 9 is set; raw-texture prims are not.
-        let dither = self.dither_enabled && tint != RAW_TEXTURE_TINT;
         let (top_a, bottom_a, top_b, bottom_b) = if y0 <= y1 {
             (t0, t2, t1, t3)
         } else {
@@ -4248,16 +4240,38 @@ impl Gpu {
         const ATTR_HALF: i64 = 1 << (ATTR_SHIFT - 1);
         let left_u0 = ((left_top.0 as i64) << ATTR_SHIFT) + ATTR_HALF;
         let left_v0 = ((left_top.1 as i64) << ATTR_SHIFT) + ATTR_HALF;
-        let right_u0 = ((right_top.0 as i64) << ATTR_SHIFT) + ATTR_HALF;
-        let right_v0 = ((right_top.1 as i64) << ATTR_SHIFT) + ATTR_HALF;
-        let delta_left_u =
-            ((left_bottom.0 as i64 - left_top.0 as i64) << ATTR_SHIFT) / height as i64;
-        let delta_left_v =
-            ((left_bottom.1 as i64 - left_top.1 as i64) << ATTR_SHIFT) / height as i64;
-        let delta_right_u =
-            ((right_bottom.0 as i64 - right_top.0 as i64) << ATTR_SHIFT) / height as i64;
-        let delta_right_v =
-            ((right_bottom.1 as i64 - right_top.1 as i64) << ATTR_SHIFT) / height as i64;
+        // Both triangles anchor their Q12 gradients on the left edge,
+        // but at opposite ends. They share a plane only if the UVs form
+        // a parallelogram and the vertical step reaches the other anchor
+        // exactly. Otherwise use the two independent triangle setups.
+        let vertical = |top: u16, bottom: u16| (bottom as i64 - top as i64) << ATTR_SHIFT;
+        let du = vertical(left_top.0, left_bottom.0);
+        let dv = vertical(left_top.1, left_bottom.1);
+        let delta_left_u = du / height as i64;
+        let delta_left_v = dv / height as i64;
+        if delta_left_u * height as i64 != du
+            || delta_left_v * height as i64 != dv
+            || vertical(right_top.0, right_bottom.0) != du
+            || vertical(right_top.1, right_bottom.1) != dv
+        {
+            return false;
+        }
+        let delta_u = ((right_top.0 as i64 - left_top.0 as i64) << ATTR_SHIFT) / width as i64;
+        let delta_v = ((right_top.1 as i64 - left_top.1 as i64) << ATTR_SHIFT) / width as i64;
+        let skip = (x_start - left) as i64;
+        let row_start = |py: i32| {
+            let row = (py - top) as i64;
+            (
+                left_u0 + row * delta_left_u + skip * delta_u,
+                left_v0 + row * delta_left_v + skip * delta_v,
+            )
+        };
+
+        let tpage_mode = self.tex_blend_mode;
+        // Same per-primitive dither rule as the textured-triangle
+        // path: flat-tint (non-raw) textured prims are dithered when
+        // GP0 0xE1 bit 9 is set; raw-texture prims are not.
+        let dither = self.dither_enabled && tint != RAW_TEXTURE_TINT;
 
         // Chunked rows with the same Q12 walk: (pos << 12) as u32 keeps
         // exactly the bits the per-pixel `(pos >> 12) as u16` reads (the
@@ -4273,18 +4287,7 @@ impl Gpu {
             blend: tpage_mode,
         };
         let row_uv = |py: i32| {
-            let row = (py - top) as i64;
-            let mut pos_u = left_u0 + row * delta_left_u;
-            let mut pos_v = left_v0 + row * delta_left_v;
-            let right_u = right_u0 + row * delta_right_u;
-            let right_v = right_v0 + row * delta_right_v;
-            let delta_u = (right_u - pos_u) / width as i64;
-            let delta_v = (right_v - pos_v) / width as i64;
-            if x_start > left {
-                let skip = (x_start - left) as i64;
-                pos_u += skip * delta_u;
-                pos_v += skip * delta_v;
-            }
+            let (pos_u, pos_v) = row_start(py);
             let q = |p: i64| (p << (24 - ATTR_SHIFT)) as u32;
             (
                 x_start,
@@ -4292,49 +4295,14 @@ impl Gpu {
                 [q(pos_u), q(pos_v), q(delta_u), q(delta_v)],
             )
         };
-        if self.draw_tex_rows(
+        // Read-after-write texture feedback and pixel tracing require triangle order.
+        self.draw_tex_rows(
             (x_start, y_start, x_end, y_end),
             shade,
             dither,
             &prim,
             row_uv,
-        ) {
-            return true;
-        }
-        for py in y_start..=y_end {
-            let row = (py - top) as i64;
-            let mut pos_u = left_u0 + row * delta_left_u;
-            let mut pos_v = left_v0 + row * delta_left_v;
-            let right_u = right_u0 + row * delta_right_u;
-            let right_v = right_v0 + row * delta_right_v;
-            let delta_u = (right_u - pos_u) / width as i64;
-            let delta_v = (right_v - pos_v) / width as i64;
-            if x_start > left {
-                let skip = (x_start - left) as i64;
-                pos_u += skip * delta_u;
-                pos_v += skip * delta_v;
-            }
-            for px in x_start..=x_end {
-                let u = (pos_u >> ATTR_SHIFT) as u16;
-                let v = (pos_v >> ATTR_SHIFT) as u16;
-                if let Some(texel) = self.sample_texture(u, v) {
-                    let shaded = if dither {
-                        modulate_tint_dithered(texel, tint.0, tint.1, tint.2, px, py)
-                    } else {
-                        modulate_tint(texel, tint.0, tint.1, tint.2)
-                    };
-                    let mode = if semi_trans && (texel & 0x8000) != 0 {
-                        tpage_mode
-                    } else {
-                        BlendMode::Opaque
-                    };
-                    self.plot_pixel(px as u16, py as u16, shaded, mode);
-                }
-                pos_u += delta_u;
-                pos_v += delta_v;
-            }
-        }
-        true
+        )
     }
 
     /// Rasterize a triangle with per-vertex tint colours AND per-vertex
