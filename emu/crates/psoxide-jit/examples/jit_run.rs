@@ -46,34 +46,12 @@ struct Rusage {
     rest: [i64; 14],
 }
 
-/// `rusage_info_v4` from `<sys/resource.h>`: a uuid then 40 u64 counters.
-#[repr(C)]
-struct RusageInfoV4 {
-    uuid: [u8; 16],
-    counters: [u64; 40],
-}
+#[path = "support/counters.rs"]
+mod counters;
+use counters::host_counters;
 
 extern "C" {
     fn getrusage(who: i32, usage: *mut Rusage) -> i32;
-    fn getpid() -> i32;
-    fn proc_pid_rusage(pid: i32, flavor: i32, buffer: *mut RusageInfoV4) -> i32;
-}
-
-/// Host instructions and cycles retired by this process so far, all threads
-/// (zeros where the kernel does not report them).
-fn host_counters() -> (u64, u64) {
-    let mut info = RusageInfoV4 {
-        uuid: [0; 16],
-        counters: [0; 40],
-    };
-    // SAFETY: the kernel fills the buffer for flavour 4 (RUSAGE_INFO_V4).
-    if unsafe { proc_pid_rusage(getpid(), 4, &mut info) } != 0 {
-        return (0, 0);
-    }
-    // user_time .. diskio_byteswritten are 18 counters, then 7 QoS times,
-    // billed and serviced system time, logical_writes and the lifetime max
-    // footprint: instructions is the 30th counter, cycles the 31st.
-    (info.counters[29], info.counters[30])
 }
 
 fn cpu_seconds() -> f64 {
@@ -277,14 +255,15 @@ fn bench(
     host.record_hashes = hash_log.is_some();
     let tier = install(&mut cpu, mode);
     let mut t0 = cpu_seconds();
-    let mut hc0 = host_counters();
+    let pid = std::process::id();
+    let mut hc0 = host_counters(pid);
     let mut tick0 = cpu.tick();
     let mut cycles0 = bus.cycles();
     let mut timing = from == 0;
     while host.frame < frames {
         if !timing && host.frame >= from {
             timing = true;
-            hc0 = host_counters();
+            hc0 = host_counters(pid);
             t0 = cpu_seconds();
             tick0 = cpu.tick();
             cycles0 = bus.cycles();
@@ -296,8 +275,12 @@ fn bench(
         host.after(&cpu, &mut bus);
     }
     let cpu_s = cpu_seconds() - t0;
-    let hc1 = host_counters();
-    let (host_insn, host_cycles) = (hc1.0 - hc0.0, hc1.1 - hc0.1);
+    let hc1 = host_counters(pid);
+    let (host_insn, host_cycles) = if hc0.1 > 0 && hc1.1 > hc0.1 && hc1.0 >= hc0.0 {
+        (hc1.0 - hc0.0, hc1.1 - hc0.1)
+    } else {
+        (0, 0)
+    };
     let timed_frames = host.frame - from;
     println!(
         "mode={mode} frames={} timed_from={from} cpu_s={cpu_s:.3} fps_per_cpu_s={:.1} host_ginsn={:.4} host_gcycles={:.4} fps_per_gcycle={:.2} instructions={} cycles={} display_hash={:016x} state_hash={:016x} audio_hash={:016x}",
@@ -305,7 +288,7 @@ fn bench(
         timed_frames as f64 / cpu_s,
         host_insn as f64 * 1e-9,
         host_cycles as f64 * 1e-9,
-        timed_frames as f64 / (host_cycles.max(1) as f64 * 1e-9),
+        if host_cycles > 0 { timed_frames as f64 / (host_cycles as f64 * 1e-9) } else { 0.0 },
         cpu.tick() - tick0,
         bus.cycles() - cycles0,
         bus.gpu.display_hash().0,
