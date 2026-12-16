@@ -40,7 +40,8 @@ pub const AREAS: [(&str, u32); 15] = [
     ("strict", 1),
     // 2: span-drawn polygon triangles cover host samples at scales above 1.
     // 3: Sprite rows share UVs only when both hardware triangle planes agree.
-    ("hw", 3),
+    // 4: A primitive sampling pixels drawn earlier in the log reads them from the target.
+    ("hw", 4),
 ];
 
 /// Version of the journey language: what the gate makes of a journey file (steps, conditions,
@@ -427,7 +428,7 @@ mod tests {
         .areas();
         assert!(busy.contains(&"cd=1".to_string()));
         assert!(busy.contains(&"mdec=1".to_string()));
-        assert!(busy.contains(&"hw=3".to_string()));
+        assert!(busy.contains(&"hw=4".to_string()));
         assert!(!busy.iter().any(|a| a.starts_with("spu=")));
     }
 

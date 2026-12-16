@@ -217,11 +217,13 @@ pub struct HwPipeline {
     /// bit-exactly so the shader can decode 4/8/15 bpp and CLUT
     /// indices without going through sRGB / replication.
     vram_texture: wgpu::Texture,
-    /// Held alive so the bind group's `TextureView` reference
-    /// stays valid for the life of the pipeline. Read indirectly
-    /// through the bind group; never queried directly.
-    #[allow(dead_code)]
+    /// Sampled through the bind group; also the colour attachment of the
+    /// resolve pass.
     vram_view: wgpu::TextureView,
+    /// Writes target pixels back into `vram_texture` (see
+    /// [`HwPipeline::resolve_bind_group`]).
+    resolve_pipeline: wgpu::RenderPipeline,
+    resolve_layout: wgpu::BindGroupLayout,
     /// Texture-filter mode uniform (0 nearest, 1 edge).
     filter_buffer: wgpu::Buffer,
 }
@@ -248,7 +250,10 @@ impl HwPipeline {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::R16Uint,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            // RENDER_ATTACHMENT: the resolve pass writes drawn pixels back.
+            usage: wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_DST
+                | wgpu::TextureUsages::RENDER_ATTACHMENT,
             view_formats: &[],
         });
         let vram_view = vram_texture.create_view(&wgpu::TextureViewDescriptor::default());
@@ -476,6 +481,67 @@ impl HwPipeline {
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
         });
 
+        let resolve_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("psx-hw-resolve"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/resolve.wgsl").into()),
+        });
+        let resolve_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("psx-hw-resolve-bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let resolve_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("psx-hw-resolve-pl"),
+                bind_group_layouts: &[&resolve_layout],
+                push_constant_ranges: &[],
+            });
+        let resolve_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("psx-hw-pipeline-resolve"),
+            layout: Some(&resolve_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &resolve_shader,
+                entry_point: Some("vs_resolve"),
+                buffers: &[],
+                compilation_options: Default::default(),
+            },
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &resolve_shader,
+                entry_point: Some("fs_resolve"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::R16Uint,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            multiview: None,
+            cache: None,
+        });
+
         Self {
             pipelines,
             blit_pipeline,
@@ -485,8 +551,45 @@ impl HwPipeline {
             vertex_capacity_bytes,
             vram_texture,
             vram_view,
+            resolve_pipeline,
+            resolve_layout,
             filter_buffer,
         }
+    }
+
+    /// The pass that copies target pixels into the sampler texture: one
+    /// fullscreen triangle over the 1024 x 512 sampler texture, cut to each
+    /// resolved rectangle by the scissor.
+    pub fn resolve_pipeline(&self) -> &wgpu::RenderPipeline {
+        &self.resolve_pipeline
+    }
+
+    /// The sampler texture, as the resolve pass's colour attachment.
+    pub fn vram_view(&self) -> &wgpu::TextureView {
+        &self.vram_view
+    }
+
+    /// Bind group of the resolve pass, reading `target_view` (the target's
+    /// raw-byte view, which is reallocated with the internal scale).
+    pub fn resolve_bind_group(
+        &self,
+        device: &wgpu::Device,
+        target_view: &wgpu::TextureView,
+    ) -> wgpu::BindGroup {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("psx-hw-resolve-bg"),
+            layout: &self.resolve_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(target_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: self.filter_buffer.as_entire_binding(),
+                },
+            ],
+        })
     }
 
     /// The fullscreen VRAM->target blit pipeline (3 vertices, no buffers).
@@ -515,6 +618,46 @@ impl HwPipeline {
     /// texture. Used by the live renderer's command-ordered VRAM
     /// mirror so texture reads see CPU→VRAM uploads and VRAM copies
     /// at the right point in the GP0 stream.
+    /// Upload `w` by `h` words from `(x, y)` (inside VRAM, no wrap) straight
+    /// from `words`, a whole VRAM image: its rows are 2048 bytes apart, which
+    /// meets the copy row alignment, so no staging copy is made here.
+    pub fn upload_vram_rect(
+        &self,
+        queue: &wgpu::Queue,
+        x: u32,
+        y: u32,
+        w: u32,
+        h: u32,
+        words: &[u16],
+    ) {
+        if w == 0 || h == 0 {
+            return;
+        }
+        debug_assert!(x + w <= VRAM_WIDTH && y + h <= VRAM_HEIGHT);
+        const _: () = assert!((VRAM_WIDTH * 2).is_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT));
+        let start = (y * VRAM_WIDTH + x) as usize;
+        let end = ((y + h - 1) * VRAM_WIDTH + x + w) as usize;
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &self.vram_texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d { x, y, z: 0 },
+                aspect: wgpu::TextureAspect::All,
+            },
+            bytemuck::cast_slice(&words[start..end]),
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(VRAM_WIDTH * 2),
+                rows_per_image: Some(h),
+            },
+            wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+        );
+    }
+
     pub fn upload_vram_rect_wrapped(
         &self,
         queue: &wgpu::Queue,
@@ -642,10 +785,10 @@ fn grown_vertex_capacity_bytes(current: u64, required: u64) -> u64 {
 
 // ---- PSX semi-trans blend states ----
 //
-// All four reuse the same factors for color and alpha (alpha
-// channel of the output is unused by egui's display path; we
-// just keep it consistent). The blend constant is bound per draw
-// call via `RenderPass::set_blend_constant`.
+// The alpha channel is not blended: it carries the written pixel's VRAM
+// bit 15 (`translator::ALPHA_BIT15_SET`), which is the source's, as on the
+// console. The blend constant is bound per draw call via
+// `RenderPass::set_blend_constant`.
 //
 // The shader pre-scales the source for each kind (`blend_encode` in
 // `prim.wgsl`) so these fixed factors reproduce the CPU's 5-bit arithmetic:
@@ -661,7 +804,10 @@ fn blend_state_average() -> wgpu::BlendState {
         dst_factor: wgpu::BlendFactor::Constant,
         operation: wgpu::BlendOperation::Add,
     };
-    wgpu::BlendState { color: c, alpha: c }
+    wgpu::BlendState {
+        color: c,
+        alpha: wgpu::BlendComponent::REPLACE,
+    }
 }
 
 /// PSX mode 1 -- `B + F`. Plain additive: `One*F + One*B`.
@@ -671,7 +817,10 @@ fn blend_state_add() -> wgpu::BlendState {
         dst_factor: wgpu::BlendFactor::One,
         operation: wgpu::BlendOperation::Add,
     };
-    wgpu::BlendState { color: c, alpha: c }
+    wgpu::BlendState {
+        color: c,
+        alpha: wgpu::BlendComponent::REPLACE,
+    }
 }
 
 /// PSX mode 2 -- `B - F`. Reverse-subtract gives
@@ -682,7 +831,10 @@ fn blend_state_sub() -> wgpu::BlendState {
         dst_factor: wgpu::BlendFactor::One,
         operation: wgpu::BlendOperation::ReverseSubtract,
     };
-    wgpu::BlendState { color: c, alpha: c }
+    wgpu::BlendState {
+        color: c,
+        alpha: wgpu::BlendComponent::REPLACE,
+    }
 }
 
 /// PSX mode 3 -- `B + F/4`. The shader emits `F / 4` (as a whole code),
@@ -693,7 +845,10 @@ fn blend_state_add_quarter() -> wgpu::BlendState {
         dst_factor: wgpu::BlendFactor::One,
         operation: wgpu::BlendOperation::Add,
     };
-    wgpu::BlendState { color: c, alpha: c }
+    wgpu::BlendState {
+        color: c,
+        alpha: wgpu::BlendComponent::REPLACE,
+    }
 }
 
 #[cfg(test)]

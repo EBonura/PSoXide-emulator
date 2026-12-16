@@ -100,7 +100,17 @@ fn fs_blit(in: BlitOut) -> @location(0) vec4<f32> {
     let tx = min(u32(in.uv.x * 1024.0), 1023u);
     let ty = min(u32(in.uv.y * 512.0), 511u);
     let word = textureLoad(vram, vec2<u32>(tx, ty), 0).r;
-    return vec4<f32>(bgr15_to_rgb(word), 1.0);
+    return vec4<f32>(bgr15_to_rgb(word), bit15_alpha((word & 0x8000u) != 0u));
+}
+
+// Target alpha for a pixel whose VRAM bit 15 is `on`: the target keeps bit 15
+// there so a resolve (resolve.wgsl) can restore it. Mirrors
+// `translator::ALPHA_BIT15_CLEAR` / `ALPHA_BIT15_SET`.
+fn bit15_alpha(on: bool) -> f32 {
+    if on {
+        return 254.0 / 255.0;
+    }
+    return 1.0;
 }
 
 const FLAG_TEXTURED:    u32 = 1u << 22u;
@@ -646,6 +656,9 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         discard;
     }
     let stp = (texel & 0x8000u) != 0u;
+    // Bit 15 of the written pixel: the texel's, or forced by GP0(E6h) bit 0,
+    // which the translator puts in the vertex alpha.
+    let bit15 = stp || in.color.a < 1.0;
     if ((in.flags & FLAG_TEX_OPAQUE_PASS) != 0u) && stp {
         discard;
     }
@@ -670,5 +683,5 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     if dither {
         rgb = dither_to_bgr15(rgb, in.position.xy);
     }
-    return vec4<f32>(blend_encode(rgb), 1.0);
+    return vec4<f32>(blend_encode(rgb), bit15_alpha(bit15));
 }
