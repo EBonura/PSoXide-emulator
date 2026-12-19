@@ -7,6 +7,41 @@ rather than argued about.
 A gap only belongs here once it has been observed on hardware. Suspicions from
 reading code belong in the relevant subsystem doc instead.
 
+## Immediate 2x ReadN restarts on the inner disc (HWTEST 3.0)
+
+Run 4F28, binary CRC 6B7FE189, is in
+`docs/hardware-refs/px8-silicon-v3.0-house-4F28.txt`. For each of the
+24 pairs add the Pause, actual gap and first-sector durations. Distances
+are relative to the sector immediately following the old read. Both the
+one-sector and twelve-sector sweeps completed with all flags clear.
+
+| Relative sector | Software gap | Total HBlanks after one sector | After twelve |
+|---|---|---|---|
+| 0 | 32 | 1141 | 1138 |
+| 0 | 105 | 3212 | 1144 |
+| 0 | 262 | 2187 | 2178 |
+| 0 | 524 | 2184 | 2178 |
+| +1 | 0 | 1252 | 1254 |
+| +163 | 0 | 1498 | 2538 |
+| −163 | 0 | 1843 | 1839 |
+| +317 | 0 | 1943 | 4025 |
+| −317 | 0 | 2405 | 2419 |
+
+The 50 contiguous House handoffs again had a median of 1144 HBlanks.
+The old emulator gave 1154. Repeated measurements of the same seek
+can differ by 1040 lines or twice that. Model the earliest observed
+turn with an approximately ten-sector rotation. Delaying the command
+by 262 or 524 lines reliably costs one turn. The exact threshold is
+unresolved. At 105 lines the two trials differ by two turns.
+
+For short implicit seeks, the signed distance shifts the angular slot.
+Half the travel time estimated from the existing SeekL curve sets a lower
+bound on the number of slots, an approximation to test with additional
+distances. The command is still ReadN at double speed. This model is
+limited to the first 1024 sectors and jumps of at most 320 sectors.
+Explicit seeks, initial reads and stream cadence are unchanged. Check
+further radii and repeat each delay before extending it.
+
 ## Contiguous double-speed CD reads after Pause (2026-12-19)
 
 SCPH-9002, HWTEST v2.28 House run B59F, binary CRC DD9DB672, five pages

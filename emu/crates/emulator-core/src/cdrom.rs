@@ -2089,11 +2089,9 @@ impl CdRom {
         self.seek_done = true;
     }
 
-    /// HWTEST v2.28, run B59F. In 45 of 50 contiguous handoffs, Pause
-    /// through the next first sector cost about eleven 2x sector periods,
-    /// even as the split between Pause and ReadN moved. Keep that dominant
-    /// phase; occasional whole-rotation misses are not deterministic.
-    fn contiguous_read_delay(&self) -> Option<u64> {
+    /// Immediate Pause -> SetLoc -> ReadN handoff. The next sector's
+    /// rotational phase depends on the preceding Pause, including INT2.
+    fn resumed_read_delay(&self) -> Option<u64> {
         if self.pause_reading_until == 0
             || self.sectors_since_read == 0
             || self.mode != 0x80
@@ -2103,12 +2101,8 @@ impl CdRom {
             return None;
         }
         let (m, s, f) = self.setloc_msf;
-        if msf_to_lba(m, s, f) != self.read_lba {
-            return None;
-        }
-        // Reconstruct the issue cycle from the existing saved Pause state.
-        // Only back-to-back requests were measured. Fall back after one
-        // sector of host delay or if a completion has yet to arrive.
+        let target = msf_to_lba(m, s, f);
+        // Recover the issue cycle from the saved Pause state.
         let start = self
             .pause_reading_until
             .checked_sub(PAUSE_READING_STATUS_CYCLES)?;
@@ -2116,11 +2110,10 @@ impl CdRom {
         let period = self.sector_read_cycles();
         let done = PAUSE_ACK_CYCLES
             + pause_from_read_cycles(period, self.sectors_since_read, self.read_began_far);
-        if !(done..done + period).contains(&elapsed) {
-            return None;
-        }
+        let gap = elapsed.checked_sub(done)?;
+        let budget = resumed_read_budget(self.read_lba, target, gap)?;
         // DataReady is chained from the ReadN ACK.
-        (11 * period).checked_sub(elapsed + self.first_response_delay())
+        budget.checked_sub(elapsed + self.first_response_delay())
     }
 
     fn cmd_read(&mut self) {
@@ -2137,7 +2130,7 @@ impl CdRom {
             return;
         }
         self.cancel_pending_data_ready_events();
-        let contiguous = self.contiguous_read_delay();
+        let resumed = self.resumed_read_delay();
         self.pause_reading_until = 0;
         self.sectors_since_read = 0;
         self.read_began_far = false;
@@ -2187,7 +2180,7 @@ impl CdRom {
         self.chain_followup(
             IrqType::DataReady,
             vec![self.stat_byte()],
-            contiguous.unwrap_or_else(|| self.initial_sector_read_cycles().saturating_add(travel)),
+            resumed.unwrap_or_else(|| self.initial_sector_read_cycles().saturating_add(travel)),
         );
     }
 

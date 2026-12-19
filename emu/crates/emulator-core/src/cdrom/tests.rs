@@ -2465,14 +2465,14 @@ fn a_restored_drive_ticks_once_to_learn_its_idle_bound() {
 
 // Exercise the controller, not just the timing formula: the measured interval
 // runs from Pause through INT2, SetLoc and the first resumed DataReady.
-fn resume_after_pause(mode: u8, sectors: u32, advance: u32, idle: u64, command: u8) -> (u64, u64) {
+fn resume_after_pause(mode: u8, sectors: u32, advance: i32, idle: u64, command: u8) -> (u64, u64) {
     let mut cd = CdRom::new();
     cd.insert_disc(Some(long_data_disc()));
-    let start = read_and_deliver(&mut cd, mode, 100, sectors) + 4_000;
+    let start = read_and_deliver(&mut cd, mode, 650, sectors) + 4_000;
     let done = start + pause_to_second_response(&mut cd, start);
     assert!(cd.tick(done + 1));
     cd.irq_flag = 0;
-    let (m, s, f) = lba_to_msf(100 + sectors + advance);
+    let (m, s, f) = lba_to_msf((650 + sectors).checked_add_signed(advance).unwrap());
     for v in [m, s, f] {
         cd.push_param(bin_to_bcd(v));
     }
@@ -2504,8 +2504,8 @@ fn immediate_contiguous_readn_shares_the_pause_budget() {
 #[test]
 fn ordinary_read_timing_outside_the_measured_contiguous_case() {
     for (mode, advance, idle, cmd) in [
-        (0x80, 1, 2000, 0x06),
-        (0x80, 0, CD_READ_TIME, 0x06),
+        (0x80, 330, 2000, 0x06),
+        (0x80, 0, 3 * CD_READ_TIME, 0x06),
         (0x80, 0, 2000, 0x1b),
         (0xc0, 0, 2000, 0x06),
         (0, 0, 2000, 0x06),
@@ -2516,6 +2516,35 @@ fn ordinary_read_timing_outside_the_measured_contiguous_case() {
         } else {
             3 * CD_READ_TIME / 2
         };
-        assert_eq!(delay, first + seek_cycles(advance));
+        assert_eq!(delay, first + seek_cycles(advance.unsigned_abs()));
     }
+}
+
+#[test]
+fn paused_inner_disc_reads_follow_the_measured_angular_windows() {
+    // 4F28 times from Pause through the next DataReady, in NTSC lines.
+    // Use the earliest observed turn and allow one sector of phase error.
+    let period = CD_READ_TIME / 2;
+    for (sectors, advance, lines) in [
+        (1, 1, 1252),
+        (12, 1, 1254),
+        (1, 163, 1498),
+        (1, -163, 1843),
+        (12, -163, 1839),
+        (1, 317, 1943),
+        (1, -317, 2405),
+        (12, -317, 2419),
+    ] {
+        let (total, _) = resume_after_pause(0x80, sectors, advance, 2000, 0x06);
+        assert!(total.abs_diff(lines * 2150) < period, "{advance}: {total}");
+    }
+    for sectors in [1, 12] {
+        for (gap, lines) in [(32, 1141), (105, 1144), (262, 2187), (524, 2184)] {
+            let (total, _) = resume_after_pause(0x80, sectors, 0, gap * 2150, 0x06);
+            assert!(total.abs_diff(lines * 2150) < period / 4, "{gap}: {total}");
+        }
+    }
+    assert_eq!(resumed_read_budget(2000, 2001, 0), None);
+    assert_eq!(resumed_read_budget(2000, 2000, 0), Some(11 * period));
+    assert_eq!(resumed_read_budget(700, 750, period * 2), None);
 }
