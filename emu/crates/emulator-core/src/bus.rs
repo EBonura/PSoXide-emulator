@@ -3954,6 +3954,19 @@ impl Bus {
         list_quiet.min(gpu_quiet)
     }
 
+    /// A stop that changes direction or synchronisation while DMA2 is still
+    /// walking a list. The F28 fault makes this worth tracing, but does not
+    /// establish what a physical controller will do to the remaining words.
+    #[inline]
+    fn reprograms_live_gpu_list(&self, value: u32) -> bool {
+        const START: u32 = 1 << 24;
+        const SYNC: u32 = 3 << 9;
+        let old = self.dma.channels[2].channel_control;
+        old & (START | SYNC) == START | (2 << 9)
+            && value & START == 0
+            && (old ^ value) & (SYNC | 1) != 0
+    }
+
     /// Deliver the rest of the node the list walker has already admitted.
     ///
     /// A DMA burst holds the bus until it ends, so the CPU's CHCR write that
@@ -4667,6 +4680,17 @@ impl Bus {
         }
         if Dma::contains(phys) {
             self.settle_dma_block_runs_for_write(phys);
+            if phys == Dma::BASE + 0x28
+                && self.reprograms_live_gpu_list(value)
+                && crate::env_flag!("PSOXIDE_TRACE_GPU_STOP")
+            {
+                let ch = self.dma.channels[2];
+                eprintln!(
+                    "[gpu-list-stop] cycle={} chcr={:08x}->{value:08x} madr={:06x} bcr={:08x} walking={}",
+                    self.cycles, ch.channel_control, ch.base, ch.block_control,
+                    self.experimental_gpu_list.is_some()
+                );
+            }
             if self.dma.write32(phys, value) {
                 self.irq.raise(IrqSource::Dma);
             }
@@ -6777,6 +6801,20 @@ mod tests {
     /// can only land between nodes. The walker must therefore finish a node it
     /// has already admitted: stopping inside it leaves half a packet in the
     /// GPU's FIFO, and the next words the CPU sends are absorbed into it.
+    #[test]
+    fn live_gpu_list_stop_distinguishes_direction_and_mode_changes() {
+        let mut bus = linked_list_upload_fixture(false, true, 0);
+        bus.gpu.enable_experimental_dma_fifo();
+        bus.run_dma_channel(2);
+        assert!(bus.reprograms_live_gpu_list(0));
+        assert!(bus.reprograms_live_gpu_list(0x400));
+        assert!(bus.reprograms_live_gpu_list(1));
+        assert!(!bus.reprograms_live_gpu_list(0x401));
+        assert!(!bus.reprograms_live_gpu_list(0x0100_0401));
+        bus.write32(Dma::BASE + 0x28, 0x401);
+        assert!(!bus.reprograms_live_gpu_list(0));
+    }
+
     #[test]
     fn stopping_a_list_finishes_the_admitted_node() {
         let mut bus = linked_list_upload_fixture(false, true, 0);

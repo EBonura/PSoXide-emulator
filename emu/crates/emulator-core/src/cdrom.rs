@@ -1848,6 +1848,12 @@ impl CdRom {
     }
 
     fn cmd_pause(&mut self) {
+        if crate::env_flag!("PSOXIDE_TRACE_CD_START") {
+            eprintln!(
+                "[cd-pause] cycle={} reading={} next={} sectors={}",
+                self.scheduling_cycle, self.reading, self.read_lba, self.sectors_since_read
+            );
+        }
         let was_motor_on = self.motor_on;
         let was_reading = self.reading;
         let ack_extra = if self.disc_present && !self.cmd_issued_during_cdda {
@@ -2065,6 +2071,12 @@ impl CdRom {
         let delay = self
             .seek_travel_cycles(target_lba.abs_diff(self.read_lba))
             .saturating_add(self.data_head_penalty());
+        if crate::env_flag!("PSOXIDE_TRACE_CD_START") {
+            eprintln!(
+                "[cd-seek] cycle={} cmd={:02x} from={} to={target_lba} mode={:02x} delay={delay}",
+                self.scheduling_cycle, self.last_command, self.read_lba, self.mode
+            );
+        }
         self.work.seeks = self.work.seeks.saturating_add(1);
         // The drive confirms a logical seek by reading the target's
         // header; until then GetlocL has nothing to report.
@@ -2131,6 +2143,7 @@ impl CdRom {
         }
         self.cancel_pending_data_ready_events();
         let resumed = self.resumed_read_delay();
+        let previous_lba = self.read_lba;
         self.pause_reading_until = 0;
         self.sectors_since_read = 0;
         self.read_began_far = false;
@@ -2177,11 +2190,15 @@ impl CdRom {
         // from the command write. Chaining it off the ACK anchors the first
         // DataReady deadline on the actual ACK cycle; anchoring on the write
         // lands the first sector ~0x800 cycles early (gate-pinned).
-        self.chain_followup(
-            IrqType::DataReady,
-            vec![self.stat_byte()],
-            resumed.unwrap_or_else(|| self.initial_sector_read_cycles().saturating_add(travel)),
-        );
+        let delay =
+            resumed.unwrap_or_else(|| self.initial_sector_read_cycles().saturating_add(travel));
+        if crate::env_flag!("PSOXIDE_TRACE_CD_START") {
+            eprintln!(
+                "[cd-start] cycle={} from={previous_lba} to={} mode={:02x} resumed={} ack_to_ready={delay} cmd={:02x}",
+                self.scheduling_cycle, self.read_lba, self.mode, resumed.is_some(), self.last_command
+            );
+        }
+        self.chain_followup(IrqType::DataReady, vec![self.stat_byte()], delay);
     }
 
     fn schedule_sector_event_at(&mut self, base_cycle: u64, delay: u64) {

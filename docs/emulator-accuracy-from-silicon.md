@@ -42,6 +42,47 @@ limited to the first 1024 sectors and jumps of at most 320 sectors.
 Explicit seeks, initial reads and stream cadence are unchanged. Check
 further radii and repeat each delay before extending it.
 
+### Checking 4F28 against the revised emulator
+
+A cold replay of the v3.0 image (BIN SHA-256 prefix `4bbbbd91f9a57339`)
+at `8d660a7d` produced main CRC `B892C3FC`. The previous build at
+`393c3bf0` produced `2BB30403`. Both used the same 4F28 console sample
+for comparison. This measures fit to the calibration run. Independent
+console coverage is still needed.
+
+| Measurement | Previous | Revised |
+|---|---:|---:|
+| Median absolute error, 24 restart pairs, HBlanks | 887.5 | 17.5 |
+| Mean absolute error for the same pairs | 970.8 | 366.8 |
+| Median absolute error, 50 contiguous House handoffs | 11 | 4 |
+| Contiguous handoffs within 15 HBlanks | 38 | 47 |
+| Exact case status and observed value, out of 235 | 162 | 182 |
+
+The 12-sector lead followed by +317 still costs 4025 HBlanks on the
+console and 1865 in the model. The 105-line gap after a one-sector lead
+costs 3212 and 1145 respectively. These outliers explain why the mean
+error remains large.
+
+### Tracing disc and GPU handoffs
+
+Set `PSOXIDE_TRACE_CD_START=1` before launching the emulator or gate.
+The stderr events show SeekL/SeekP, ReadN/ReadS and Pause. Cycle stamps
+are emulated cycles. The read delay is measured from acknowledgement
+to the scheduled first data event. The previous LBA on a read may
+already reflect an explicit seek. Inspect the preceding seek event for
+the actual head displacement. The sector count on Pause tracks sectors
+delivered by the drive. Ignore idle Pause events when counting transfers.
+
+Set `PSOXIDE_TRACE_GPU_STOP=1` to report 32-bit DMA2 control writes that
+clear START and change direction or sync mode while a list is active.
+The unmodified v3.0 disc produced 119 such writes with the emulator
+walker active, including 47 during the stress stage. The on-disc busy
+counter is sampled only on timeout. A zero there says nothing about
+successful attempts. The console stopped at set A row 10. The trace
+identifies a risky sequence without assigning an unproven memory
+corruption effect to the emulator. Leave both variables unset for
+normal runs.
+
 ## Contiguous double-speed CD reads after Pause (2026-12-19)
 
 SCPH-9002, HWTEST v2.28 House run B59F, binary CRC DD9DB672, five pages
