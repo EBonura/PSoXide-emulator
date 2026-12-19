@@ -2624,20 +2624,15 @@ impl Cpu {
                 }
             }
             match instr & 0x3f {
-                // KNOWN GAP (conformance 0x8b): silicon computes the full
-                // cross in BOTH phases of the controlled scene-C replica,
-                // while this model's phases classify differently (spaced
-                // first-materialization vs packed register-reuse cadence)
-                // and 0x8b fails. Restricting establishment to RTPT fixes
-                // 0x8b's invariant but breaks the small-value settle cases
-                // 0x74-0x78 through the same substitution arms; no simple
-                // write-side-effect model covers both (see the SXY dump
-                // notes in hardware-tests). The real fix is modeling the
-                // positive-winding anomaly itself.
-                0x30 | 0x06 => {
+                // RTPT produces projected coordinates. NCLIP only reads
+                // them: it can retain active history but cannot create
+                // or revive it. Otherwise CPU-only NCLIP sequences forward
+                // the new Y after the first command (v3 4F28, cases 126-139).
+                0x30 => {
                     self.gte_nclip_rtpt_history = true;
                     self.gte_nclip_history_tick = self.tick;
                 }
+                0x06 if self.nclip_projection_active() => self.gte_nclip_history_tick = self.tick,
                 _ => self.gte_nclip_rtpt_history = false,
             }
             if matches!(instr & 0x3f, 0x01 | 0x30) {
@@ -4402,6 +4397,53 @@ mod tests {
         cpu.seed_from_exe(0x8000_3000, 0, None);
 
         assert_eq!(cpu.cop0[12], 0x4000_0401);
+    }
+
+    #[test]
+    fn nclip_cpu_only_poison_sequence_matches_v3_and_v218() {
+        // HWTEST v3 run 4F28 and both v2.18 runs. Direct SXY writes,
+        // NCLIP, swapped far vertices, NCLIP, then restore and read at +2.
+        // Scene B leaves SXY2 equal to scene C's second vertex. This
+        // controls both halves of case 139 without seeding internal flags.
+        let mut cpu = Cpu::new();
+        cpu.cop0[12] |= 1 << 30;
+        let mut code = Vec::new();
+        let mut issue = |vertices: &[(u32, u32)], gap, read: u32| {
+            for &(rd, value) in vertices {
+                let rd = rd + 4;
+                code.extend([
+                    0x3c00_0000 | (rd << 16) | (value >> 16),
+                    0x3400_0000 | (rd << 21) | (rd << 16) | (value & 0xffff),
+                ]);
+            }
+            for &(rd, _) in vertices {
+                // Move to t0, MTC2. One instruction between SXY1 and SXY2.
+                code.extend([0x0000_4025 | ((rd + 4) << 21), 0x4888_0000 | (rd << 11)]);
+            }
+            code.push(0x4a00_0006);
+            code.extend(std::iter::repeat_n(0, gap));
+            code.extend([0x4800_c000 | (read << 16), 0]); // MFC2 MAC0, load delay
+        };
+        for (v0, v1, v2, reg) in [
+            (0x006e_0095, 0xffe2_0094, 0xffde_00dc, 9),
+            (0x0073_00d5, 0xffde_00dc, 0xffd8_0130, 11),
+            (0x0079_011f, 0xffd8_0130, 0xffd2_0194, 13),
+        ] {
+            issue(&[(12, v0), (13, v1), (14, v2)], 64, reg);
+            issue(&[(13, v2), (14, v1)], 64, 0);
+            issue(&[(13, v1), (14, v2)], 2, reg + 1);
+        }
+        issue(&[(12, 0), (13, 10), (14, 10 << 16)], 64, 0);
+        issue(&[(13, 10 << 16), (14, 10)], 64, 0);
+        issue(&[(12, 0), (13, 10), (14, 10 << 16)], 2, 15);
+        let mut bus = Bus::new(synthetic_bios_with_words(&code)).unwrap();
+        for _ in code {
+            cpu.step(&mut bus).unwrap();
+        }
+        assert_eq!(cpu.gprs[10], 0xac4);
+        assert_eq!(cpu.gprs[12], 0x1026);
+        assert_eq!(&cpu.gprs[13..=14], &[0x165a; 2]);
+        assert_eq!(cpu.gprs[15], 0);
     }
 
     #[test]

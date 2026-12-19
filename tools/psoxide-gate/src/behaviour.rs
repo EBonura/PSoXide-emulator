@@ -21,7 +21,7 @@ use sha2::{Digest, Sha256};
 /// [`JOURNEY_LANGUAGE`].
 pub const AREAS: [(&str, u32); 15] = [
     // 2: NCLIP sees both CPU-written SXY2 coordinates after one intervening instruction.
-    ("cpu", 2),
+    ("cpu", 3),
     ("gte", 1),
     ("muldiv", 1),
     // 3: Model short inner-disc restarts and missed turns measured on 4F28.

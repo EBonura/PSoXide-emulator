@@ -480,20 +480,36 @@ write side is the remaining suspect. The observed hashes move between
 builds while staying stable within one, which points at content rather
 than timing.
 
-### NCLIP positive-winding anomaly (`0x8B`)
+### NCLIP and projection history (case 139)
 
-The one conformance case still failing in the emulator, and the console
-passes it. The console computes the full cross product in both phases of
-the controlled scene-C replica; the emulator's hazard model substitutes
-an old Y in the settled reference phase, so its two phases disagree.
-Two narrow fixes were tried and reverted: keying the spaced-cadence rule
-on the SXY1->SXY2 gap alone, and restricting history establishment to
-RTPT. Each repaired `0x8B` and broke the small-value settle cases
-`0x74`-`0x78`, which the console passes. The model needs the
-positive-winding anomaly itself, not another calibrated special case.
-The v1.17 discriminators `0xAD`-`0xB0` were added for exactly this and
-their console values are now in hand, including the read-interlock
-result below.
+[HWTEST v3.0 run 4F28](hardware-refs/px8-silicon-v3.0-house-4F28.txt)
+(binary CRC 6B7FE189) and both v2.18 console runs agree across these
+controlled vertex swaps. Numbers below are hexadecimal MAC0 readings.
+
+| Capture | 116–120 | 126–134 | 138 | 139 |
+|---|---|---|---|---|
+| v1.24 console | PASS 64 | 874 | AFE | PASS F3A |
+| v2.18 and v3.0 consoles | FAIL 0 | AC4 | 1026 | PASS 165A |
+| v3.0 emulator before change | PASS 64 | 874 | AFE | FAIL F3A |
+
+Case 139 checks that two readings agree. The full determinant is 0x3E7E.
+Both observed PASS values differ from that, so a pass alone cannot
+establish correct timing. The newer recordings are also why reproducing
+the zero in 116–120 matters even when the guest labels it FAIL.
+
+Only RTPT now establishes projection history. NCLIP retains live history
+but cannot start it. In a CPU-only run, the two early positive products
+can then see both old coordinates throughout the sequence. The CPU
+regression test `nclip_cpu_only_poison_sequence_matches_v3_and_v218`
+checks the swaps, both reads for 139 and the small triangle. The cause
+of the historical split remains unproven.
+
+The separate 4F28 AVSZ3 probes returned 15998, 3898, 15998, 3898 at
+both zero and one NOP. The v2.28 probes below use the same aligned
+instruction bursts and give different answers. The emulator retains
+the v2.28 model here (28/36 reads match 4F28). Repeat both sequences
+in the same boot with controlled preceding state before changing this
+window. The SXYP path in case 173 also remains open.
 
 ### Direct SXY2 writes before NCLIP (2026-12-19)
 
@@ -513,7 +529,7 @@ agreed in every trial.
 The CPU now limits stale input products to the adjacent instruction
 when a CPU write replaces CPU-written SXY2 without active projection
 history. The two FIFO controls also gave 15998. The experiment leaves
-timing after RTPT and the broader 0x8B question open.
+timing after RTPT open.
 
 Replay all 18 probes with
 `cargo test -p emulator-core --lib nclip_input_phase_matches_scph_9002`.
