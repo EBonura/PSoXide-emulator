@@ -24,7 +24,8 @@ pub const AREAS: [(&str, u32); 15] = [
     ("cpu", 2),
     ("gte", 1),
     ("muldiv", 1),
-    ("cd", 1),
+    // 2: Contiguous Pause to ReadN handoffs use the measured B59F startup timing.
+    ("cd", 2),
     ("spu", 1),
     ("pad", 1),
     ("mdec", 1),
@@ -427,7 +428,7 @@ mod tests {
             ..Touched::default()
         }
         .areas();
-        assert!(busy.contains(&"cd=1".to_string()));
+        assert!(busy.contains(&"cd=2".to_string()));
         assert!(busy.contains(&"mdec=1".to_string()));
         assert!(busy.contains(&"hw=4".to_string()));
         assert!(!busy.iter().any(|a| a.starts_with("spu=")));
