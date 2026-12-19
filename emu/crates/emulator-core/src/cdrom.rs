@@ -1315,6 +1315,7 @@ impl CdRom {
     fn queue_command(&mut self, command: u8, now: u64) {
         self.commands_dispatched += 1;
         self.update_spindown(now);
+        let previous = self.last_command;
         self.last_command = command;
         if (command as usize) < self.command_hist.len() {
             self.command_hist[command as usize] += 1;
@@ -1340,7 +1341,15 @@ impl CdRom {
         // million without one). Only GetStat was sent on the console; the
         // controller holds one pending response, so any command is taken to
         // do the same.
-        self.drop_pending_command_irq(0x09, IrqType::Complete);
+        let interrupted_pause = self.drop_pending_command_irq(0x09, IrqType::Complete);
+        // Once stopped, keep the previous read length only for an immediate
+        // Pause (completed) -> SetLoc -> ReadN. A replaced INT2 or any
+        // intervening command invalidates that timing sample.
+        if !self.reading
+            && (interrupted_pause || !matches!((previous, command), (0x09, 0x02) | (0x02, 0x06)))
+        {
+            self.sectors_since_read = 0;
+        }
         // Stash the issue-time cycle so each `schedule_*_response`
         // call below resolves its absolute deadline against the
         // right anchor, without threading `now` through every
@@ -2080,6 +2089,40 @@ impl CdRom {
         self.seek_done = true;
     }
 
+    /// HWTEST v2.28, run B59F. In 45 of 50 contiguous handoffs, Pause
+    /// through the next first sector cost about eleven 2x sector periods,
+    /// even as the split between Pause and ReadN moved. Keep that dominant
+    /// phase; occasional whole-rotation misses are not deterministic.
+    fn contiguous_read_delay(&self) -> Option<u64> {
+        if self.pause_reading_until == 0
+            || self.sectors_since_read == 0
+            || self.mode != 0x80
+            || self.limit_fast_data()
+            || !self.setloc_pending
+        {
+            return None;
+        }
+        let (m, s, f) = self.setloc_msf;
+        if msf_to_lba(m, s, f) != self.read_lba {
+            return None;
+        }
+        // Reconstruct the issue cycle from the existing saved Pause state.
+        // Only back-to-back requests were measured. Fall back after one
+        // sector of host delay or if a completion has yet to arrive.
+        let start = self
+            .pause_reading_until
+            .checked_sub(PAUSE_READING_STATUS_CYCLES)?;
+        let elapsed = self.scheduling_cycle.checked_sub(start)?;
+        let period = self.sector_read_cycles();
+        let done = PAUSE_ACK_CYCLES
+            + pause_from_read_cycles(period, self.sectors_since_read, self.read_began_far);
+        if !(done..done + period).contains(&elapsed) {
+            return None;
+        }
+        // DataReady is chained from the ReadN ACK.
+        (11 * period).checked_sub(elapsed + self.first_response_delay())
+    }
+
     fn cmd_read(&mut self) {
         if !self.disc_present {
             // No disc: two-phase response like the other error-returning
@@ -2094,6 +2137,7 @@ impl CdRom {
             return;
         }
         self.cancel_pending_data_ready_events();
+        let contiguous = self.contiguous_read_delay();
         self.pause_reading_until = 0;
         self.sectors_since_read = 0;
         self.read_began_far = false;
@@ -2143,7 +2187,7 @@ impl CdRom {
         self.chain_followup(
             IrqType::DataReady,
             vec![self.stat_byte()],
-            self.initial_sector_read_cycles().saturating_add(travel),
+            contiguous.unwrap_or_else(|| self.initial_sector_read_cycles().saturating_add(travel)),
         );
     }
 

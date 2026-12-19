@@ -7,6 +7,36 @@ rather than argued about.
 A gap only belongs here once it has been observed on hardware. Suspicions from
 reading code belong in the relevant subsystem doc instead.
 
+## Contiguous double-speed CD reads after Pause (2026-12-19)
+
+SCPH-9002, HWTEST v2.28 House run B59F, binary CRC DD9DB672, five pages
+in `docs/hardware-refs/px8-silicon-v2.28-house-B59F.txt`. Use the SDK's
+`psoxide-hwtest house <file>` against the matched emulator capture F5D397FE.
+Within each of the plain and copy trials pair the Pause of request i with
+the first-sector time of i+1 when its LBA equals i's LBA plus received
+count. This excludes the initial reads and the two backwards seeks.
+
+Of 50 such pairs, 45 took 1134–1151 HBlanks, four 2174–2184 and one
+3218. Median 1144.5 on the console, 1415 in the emulator. The separate
+times vary widely. For example, in the plain trial 988 + 158 and
+671 + 476 yield almost the same total. The time after first sector
+through the last sector is already within ten HBlanks for all 54 reads.
+
+Model the dominant phase as eleven double-speed sector periods from
+Pause issue until DataReady. The guest also incurs a small unmeasured
+gap between timers and polls for IRQs. Use only the observed command
+sequence after a completed Pause with no intervening data, seek or mode
+change. Allow up to one sector period for software to send SetLoc and
+ReadN. This cutoff is provisional pending a controlled delay sweep.
+The deterministic model does not add random late rotations. Exercise
+the deadlines with `cargo test -p emulator-core --lib cdrom::`.
+
+Still open: the first read after boot (11042 vs 528 HBlanks), the
+second trial's initial read (826 vs 2914), and both returns from LBA
+981 to 664 (1535 and 1531 vs 4084). Measure controlled head positions
+and idle durations before changing seek or spin-up costs. Neither
+House trial reproduced a console hang.
+
 ## The first complete capture (2026-07-26)
 
 `docs/hardware-refs/px7-silicon-2026-07-26.txt`, HWTEST v1.4, recovered from a
