@@ -2518,6 +2518,24 @@ impl Cpu {
         }
     }
 
+    #[inline]
+    fn nclip_projection_active(&self) -> bool {
+        self.gte_nclip_rtpt_history && self.tick.wrapping_sub(self.gte_nclip_history_tick) <= 4096
+    }
+
+    #[inline]
+    fn nclip_reads_early_sxy2(&self) -> bool {
+        // SCPH-9002, run 74D0: one intervening instruction settles both
+        // coordinates after a CPU overwrite of CPU-written SXY2. The probe
+        // cleared projection history, so retain the separately measured
+        // two-tick window for RTPT history and overwritten transform output.
+        match self.tick.wrapping_sub(self.gte_sxy2_write_tick) {
+            1 => true,
+            2 => self.nclip_projection_active() || self.gte_prev_sxy2_from_transform,
+            _ => false,
+        }
+    }
+
     /// Dispatch table for COP2 (GTE) instructions (primary opcode
     /// `0x12`). Bit 25 selects: when clear, the upper 5 bits of bits
     /// 25..=21 pick MFC2/CFC2/MTC2/CTC2; when set, the bottom 25 bits
@@ -2560,7 +2578,7 @@ impl Cpu {
             // than a deadline ending on the final internal cycle.
             self.gte_busy_until = bus.cycles() + Gte::command_cycles(instr) as u64 + 1;
             let recent_cop2_write = self.tick.wrapping_sub(self.gte_last_write_tick) <= 2;
-            if (instr & 0x3f) == 0x06 && self.tick.wrapping_sub(self.gte_sxy2_write_tick) <= 2 {
+            if (instr & 0x3f) == 0x06 && self.nclip_reads_early_sxy2() {
                 // NCLIP's two positive SXY2 products are its early phase.
                 // SXY2.x is not forwarded from the immediately preceding
                 // MTC2. SXY2.y is forwarded only by the packed (two-cycle)
@@ -2578,8 +2596,7 @@ impl Cpu {
                 let old_x2 = self.gte_prev_sxy2_x as i64;
                 let sxy01_gap = self.gte_sxy_write_tick[1].wrapping_sub(self.gte_sxy_write_tick[0]);
                 let sxy12_gap = self.gte_sxy_write_tick[2].wrapping_sub(self.gte_sxy_write_tick[1]);
-                let history_active = self.gte_nclip_rtpt_history
-                    && self.tick.wrapping_sub(self.gte_nclip_history_tick) <= 4096;
+                let history_active = self.nclip_projection_active();
                 let spaced_sxy_triplet = history_active && sxy01_gap == 3 && sxy12_gap == 3;
                 let early_y2 = if spaced_sxy_triplet
                     || (!history_active && !self.gte_prev_sxy2_from_transform)
@@ -4385,6 +4402,56 @@ mod tests {
         cpu.seed_from_exe(0x8000_3000, 0, None);
 
         assert_eq!(cpu.cop0[12], 0x4000_0401);
+    }
+
+    #[test]
+    fn nclip_input_phase_matches_scph_9002() {
+        // v2.28 run 74D0, records AE4..AF5. AVSZ3 separates these direct
+        // writes from the RTPT history cases. Execute both MAC0 reads, so
+        // an incorrect early product cannot masquerade as result latency.
+        for k in 0..18 {
+            let prior_x = if k & 1 == 0 { 404 } else { 304 };
+            let prior_y = if k & 2 == 0 { -46i16 } else { -40 };
+            let mut cpu = Cpu::new();
+            cpu.cop0[12] |= 1 << 30; // enable COP2
+            cpu.gprs[8] = 0x0079_011f;
+            cpu.gprs[9] = 0xffd8_0130;
+            cpu.gprs[10] = 0xffd2_0194;
+            cpu.gprs[12] = prior_x | ((prior_y as u32) << 16);
+            let mut code = vec![0x4888_6000, 0x4889_6800, 0x488c_7000];
+            code.extend([0; 4]);
+            code.push(0x4a00_002d); // AVSZ3
+            code.extend([0; 16]);
+            if k < 16 {
+                code.extend([0x4889_6800, 0x488a_7000]);
+            } else {
+                code.extend([0x4888_7800, 0x4889_7800, 0x488a_7800]);
+            }
+            let gap = if k < 16 {
+                [0, 1, 2, 4][k / 4]
+            } else {
+                [0, 4][k - 16]
+            };
+            code.extend(std::iter::repeat_n(0, gap));
+            code.extend([0x4a00_0006, 0, 0, 0x480b_c000, 0]);
+            code.extend([0; 32]);
+            code.extend([0x480d_c000, 0]);
+            let mut bus = Bus::new(synthetic_bios_with_words(&code)).unwrap();
+            for _ in &code {
+                cpu.step(&mut bus).unwrap();
+            }
+            let expected = if k < 4 {
+                [15998, 3898, 17822, 5722][k]
+            } else {
+                15998
+            };
+            assert_eq!(
+                [cpu.gprs[11], cpu.gprs[13]],
+                [expected; 2],
+                "probe {:X}",
+                0xae4 + k
+            );
+        }
     }
 
     #[test]

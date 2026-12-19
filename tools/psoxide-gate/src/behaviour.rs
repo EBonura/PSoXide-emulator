@@ -20,7 +20,8 @@ use sha2::{Digest, Sha256};
 /// [`table`]: the first is a digest of the conformance rule set, the second
 /// [`JOURNEY_LANGUAGE`].
 pub const AREAS: [(&str, u32); 15] = [
-    ("cpu", 1),
+    // 2: NCLIP sees both CPU-written SXY2 coordinates after one intervening instruction.
+    ("cpu", 2),
     ("gte", 1),
     ("muldiv", 1),
     ("cd", 1),

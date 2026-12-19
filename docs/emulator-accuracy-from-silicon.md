@@ -430,6 +430,29 @@ The v1.17 discriminators `0xAD`-`0xB0` were added for exactly this and
 their console values are now in hand, including the read-interlock
 result below.
 
+### Direct SXY2 writes before NCLIP (2026-12-19)
+
+[Run 74D0](hardware-refs/px8-silicon-2026-12-19-v2.28-overlap.txt)
+on an SCPH-9002 returned all four pages, binary CRC 75316B84. The
+v2.28 GTE overlap session used AVSZ3 to clear projection history, then
+issued consecutive MTC2 writes to SXY1 and SXY2. It varied the previous
+SXY2 coordinates and the number of NOPs before NCLIP. Both MAC0 reads
+agreed in every trial.
+
+| NOPs | Hardware MAC0 in prior-coordinate order | Emulator before fix |
+|---|---|---|
+| 0 | 15998, 3898, 17822, 5722 | same |
+| 1 | 15998 in all four trials | 15998, 3898, 17822, 5722 |
+| 2 or 4 | 15998 in all four trials | same |
+
+The CPU now limits stale input products to the adjacent instruction
+when a CPU write replaces CPU-written SXY2 without active projection
+history. The two FIFO controls also gave 15998. The experiment leaves
+timing after RTPT and the broader 0x8B question open.
+
+Replay all 18 probes with
+`cargo test -p emulator-core --lib nclip_input_phase_matches_scph_9002`.
+
 ### The CPU does not stall on COP2 reads
 
 `0xB0` brackets `nclip` plus an immediate `mfc2` against a two-nop
