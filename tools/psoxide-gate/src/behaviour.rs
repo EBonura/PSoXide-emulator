@@ -24,8 +24,9 @@ pub const AREAS: [(&str, u32); 15] = [
     ("cpu", 3),
     ("gte", 1),
     ("muldiv", 1),
+    // 4: Explicit contiguous logical seeks after a double-speed Pause.
     // 3: Model short inner-disc restarts and missed turns measured on 4F28.
-    ("cd", 3),
+    ("cd", 4),
     ("spu", 1),
     ("pad", 1),
     ("mdec", 1),
@@ -428,7 +429,7 @@ mod tests {
             ..Touched::default()
         }
         .areas();
-        assert!(busy.contains(&"cd=3".to_string()));
+        assert!(busy.contains(&"cd=4".to_string()));
         assert!(busy.contains(&"mdec=1".to_string()));
         assert!(busy.contains(&"hw=4".to_string()));
         assert!(!busy.iter().any(|a| a.starts_with("spu=")));

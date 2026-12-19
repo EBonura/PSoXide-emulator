@@ -2,7 +2,7 @@
 # (tools/psoxide-gate/src/behaviour.rs). Renew with
 # PSOXIDE_BEHAVIOUR_RELOCK=1 cargo test -p psoxide-gate behaviour
 card = "1 3a575ffb150dca2b1d4922a92938c976c8c12914f994b5715f26d484342615eb"
-cd = "3 5c5a800262d691020dc89f3448d13be50598f5c47758bd77ab5e7f5ce1bf7020"
+cd = "4 3f66e87b43a2ce60f9ebe43ee2fc06caface8dd80a452e39d7abc9e557a01356"
 cpu = "3 a83ea56c14043ade477a99353d70f4a16a1065c2f286a8f7e54571769cf8c6d8"
 dma = "1 73bee277935e75b7ef722e7b4b8afd39215bb3e21c8194c3e6d20f34ee4066ee"
 gpu = "4 c8b35c151a50f50e2ecb65e19676554eb5014c3cc7e1317957cedaca44c7269c"

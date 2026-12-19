@@ -314,6 +314,10 @@ pub struct CdRom {
     /// second response comes much later and does not gate it. 0 when none.
     #[serde(default)]
     pause_reading_until: u64,
+    /// A recent 2x data Pause can still cost rotations on a logical seek
+    /// after the status bit clears, including across an idle second Pause.
+    #[serde(default)]
+    paused_data_at: Option<u64>,
     /// Sectors delivered since the last ReadN/ReadS began. A Pause out of a
     /// read takes longer the more of the read has gone by
     /// ([`pause_from_read_cycles`]).
@@ -628,6 +632,7 @@ impl CdRom {
             motor_on: false,
             spindown_until: None,
             pause_reading_until: 0,
+            paused_data_at: None,
             sectors_since_read: 0,
             read_began_far: false,
             head_on_audio: false,
@@ -1084,6 +1089,7 @@ impl CdRom {
     /// motor stops, any in-flight read is cancelled, and the next
     /// `GetID` returns the no-disc response again.
     pub fn insert_disc(&mut self, disc: Option<Disc>) {
+        self.paused_data_at = None;
         self.disc = disc;
         self.cdda_sector = None;
         self.disc_present = self.disc.is_some();
@@ -1341,6 +1347,11 @@ impl CdRom {
         // million without one). Only GetStat was sent on the console; the
         // controller holds one pending response, so any command is taken to
         // do the same.
+        // GetStat, SetLoc, Pause and SetMode can intervene without moving
+        // the head. A logical seek consumes this history in cmd_seek.
+        if !matches!(command, 0x01 | 0x02 | 0x09 | 0x0e | 0x15) {
+            self.paused_data_at = None;
+        }
         let interrupted_pause = self.drop_pending_command_irq(0x09, IrqType::Complete);
         // Once stopped, keep the previous read length only for an immediate
         // Pause (completed) -> SetLoc -> ReadN. A replaced INT2 or any
@@ -1906,6 +1917,8 @@ impl CdRom {
             // Out of a read the drive reports reading for a few milliseconds
             // more, then the second response comes whole sector periods
             // later (see `pause_from_read_cycles`).
+            self.paused_data_at = (self.mode == 0x80 && self.sectors_since_read != 0)
+                .then_some(self.scheduling_cycle);
             self.pause_reading_until = self
                 .scheduling_cycle
                 .saturating_add(PAUSE_READING_STATUS_CYCLES);
@@ -2068,8 +2081,30 @@ impl CdRom {
             let (m, s, f) = self.setloc_msf;
             msf_to_lba(m, s, f)
         };
+        let distance = target_lba.abs_diff(self.read_lba);
+        // HWTEST 3.1 E87: 22 contiguous seek-first restarts on the inner
+        // disc. Median 2275 HBlanks to first data vs 577 with ordinary
+        // travel. Account for the residual here, leaving the ReadN pipeline
+        // and sector cadence alone. The split before ReadN is estimated.
+        let recent_pause = self
+            .paused_data_at
+            .take()
+            .and_then(|at| self.scheduling_cycle.checked_sub(at))
+            .is_some_and(|elapsed| elapsed <= 8 * (CD_READ_TIME / 2));
+        let extra = if recent_pause
+            && self.last_command == 0x15
+            && self.mode == 0x80
+            && !self.limit_fast_data()
+            && distance == 0
+            && target_lba < 16_384
+        {
+            EXPLICIT_RESTART_EXTRA
+        } else {
+            0
+        };
         let delay = self
-            .seek_travel_cycles(target_lba.abs_diff(self.read_lba))
+            .seek_travel_cycles(distance)
+            .saturating_add(extra)
             .saturating_add(self.data_head_penalty());
         if crate::env_flag!("PSOXIDE_TRACE_CD_START") {
             eprintln!(

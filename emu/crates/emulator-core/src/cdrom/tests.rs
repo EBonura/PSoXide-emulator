@@ -2548,3 +2548,53 @@ fn paused_inner_disc_reads_follow_the_measured_angular_windows() {
     assert_eq!(resumed_read_budget(2000, 2000, 0), Some(11 * period));
     assert_eq!(resumed_read_budget(700, 750, period * 2), None);
 }
+
+#[test]
+fn logical_restart_survives_status_poll_and_idle_pause_once() {
+    let mut cd = CdRom::new();
+    cd.insert_disc(Some(long_data_disc()));
+    let start = read_and_deliver(&mut cd, 0x80, 650, 3) + 4000;
+    pause_to_second_response(&mut cd, start);
+    cd.queue_command(0x01, start + 40000);
+    cd.tick(start + 70000);
+    cd.irq_flag = 0;
+    pause_to_second_response(&mut cd, start + 80000);
+    let mut restored: CdRom = postcard::from_bytes(&postcard::to_allocvec(&cd).unwrap()).unwrap();
+    assert_eq!(restored.paused_data_at, Some(start));
+    let (m, s, f) = lba_to_msf(653);
+    restored.setloc_msf = (bin_to_bcd(m), bin_to_bcd(s), bin_to_bcd(f));
+    restored.last_command = 0x15;
+    restored.scheduling_cycle = start + 150000;
+    restored.pending.clear();
+    restored.cmd_seek();
+    let delay = |drive: &CdRom| drive.pending[0].followup.as_ref().unwrap().delay;
+    assert_eq!(delay(&restored), seek_cycles(0) + EXPLICIT_RESTART_EXTRA);
+    restored.pending.clear();
+    restored.cmd_seek();
+    assert_eq!(delay(&restored), seek_cycles(0));
+}
+
+#[test]
+fn unrelated_seeks_retain_the_normal_curve() {
+    for (command, mode, from, to, age) in [
+        (0x16, 0x80, 651, 651, 1000),
+        (0x15, 0, 651, 651, 1000),
+        (0x15, 0xc0, 651, 651, 1000),
+        (0x15, 0x80, 651, 652, 1000),
+        (0x15, 0x80, 651, 651, 5 * CD_READ_TIME),
+        (0x15, 0x80, 50000, 50000, 1000),
+    ] {
+        let mut cd = CdRom::new();
+        cd.mode = mode;
+        cd.last_command = command;
+        cd.read_lba = from;
+        cd.motor_on = true;
+        let (m, s, f) = lba_to_msf(to);
+        cd.setloc_msf = (bin_to_bcd(m), bin_to_bcd(s), bin_to_bcd(f));
+        cd.paused_data_at = Some(10);
+        cd.scheduling_cycle = age + 10;
+        cd.cmd_seek();
+        let extra = cd.pending[0].followup.as_ref().unwrap().delay;
+        assert_eq!(extra, seek_cycles(from.abs_diff(to)));
+    }
+}

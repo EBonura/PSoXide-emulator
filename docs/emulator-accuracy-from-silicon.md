@@ -7,6 +7,35 @@ rather than argued about.
 A gap only belongs here once it has been observed on hardware. Suspicions from
 reading code belong in the relevant subsystem doc instead.
 
+## Logical seeks after a data Pause (HWTEST 3.1)
+
+Console recording E87, main payload 19F89E40. The initial 140 sectors
+and the first sector after the jump are followed by 22 contiguous logical
+seeks. The console delivered all 620 sectors without a route flag. Its
+47 unrelated GPU rows completed all 1,128 repetitions. Exclude pair 6
+of the separate gap sweep, whose actual delay was only 3 of 524 lines.
+
+| First data after a contiguous seek, HBlanks | Console | Previous | Revised |
+|---|---:|---:|---:|
+| Median startup | 2275 | 577 | 2255 |
+| Median absolute error | | 1698 | 51.5 |
+| Mean absolute error | | 1417.8 | 603.6 |
+
+These are calibration data from one console. Re-run the console image,
+decode all stages and compare the first field of F0E through F3A at
+stride two. Require all 29 route flags clear, including the seed.
+All 95 pages decoded. The same 229 of 235 case statuses matched.
+
+The active Pause starts a short window independent of the status bit.
+GetStat, SetMode, SetLoc and another idle Pause preserve the window.
+The next SeekL consumes it. The extra delay only applies at double data
+speed, at the next unread sector, below LBA 16384, within eight sector
+periods. The radius and time cutoffs are estimates. The console measured
+first data, so the split between seek completion and ReadN is uncertain.
+This models the median and misses early and late rotations. It leaves
+ordinary ReadN, SeekP, audio and oracle fast reads alone. Save-state
+format 19 includes the Pause timestamp. Memory cards are unchanged.
+
 ## Immediate 2x ReadN restarts on the inner disc (HWTEST 3.0)
 
 Run 4F28, binary CRC 6B7FE189, is in

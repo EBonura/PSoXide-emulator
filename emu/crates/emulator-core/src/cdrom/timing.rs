@@ -388,3 +388,7 @@ mod tests {
         assert!(seek_cycles(290_000) > 500 * MS);
     }
 }
+
+/// E87 F0E..F3A, median residual in NTSC HBlanks for a contiguous
+/// double-speed logical seek following an acknowledged data Pause.
+pub(super) const EXPLICIT_RESTART_EXTRA: u64 = 1698 * MASTER_CLOCK / (60 * 263);
