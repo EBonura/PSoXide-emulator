@@ -218,6 +218,13 @@ fn vs_main(in: VertexIn) -> VertexOut {
     var out: VertexOut;
     out.position = vec4<f32>(ndc_xy.x, -ndc_xy.y, 0.0, 1.0);
     out.color    = in.color;
+    if (in.planes3.w & HOST_POSITION) != 0u && (in.flags & FLAG_PLANE_RGB) != 0u {
+        // For span rectangles, pos and uv.x carry signed Q6 endpoint
+        // colours. Allow extrapolation at the two rectangle boundaries;
+        // only their interior sample centres are inside the triangle.
+        let blue = i32(in.uv.x) - 32768;
+        out.color = vec4<f32>(vec3<f32>(vec3<i32>(in.pos, blue)) / (64.0 * 255.0), in.color.a);
+    }
     out.uv       = vec2<f32>(f32(in.uv.x), f32(in.uv.y));
     out.flags    = in.flags;
     out.tex_window = in.tex_window;
@@ -544,15 +551,17 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     var color = in.color;
     if (in.flags & FLAG_PLANE_RGB) != 0u {
         let px = plane_pixel(in.position.xy);
-        // 2D quads keep the colour of their native pixel across its sub-pixels.
-        var sub = plane_subpixel(in.position.xy);
-        if (in.flags & FLAG_PIXEL_COLOUR) != 0u {
-            sub = vec2<f32>(0.0, 0.0);
+        // A covered subpixel need not cover the native sample. Evaluating
+        // the wrapping 8.24 plane there first can turn -1 into 255, and
+        // its signed gradient can overflow on thin triangles. Use the
+        // rasterizer's interpolated colour at the actual covered sample.
+        // Keep exact PSX arithmetic at 1x, 3x centres and on 2D sprites.
+        let exact = u_texfilter.y <= 1u || (in.flags & FLAG_PIXEL_COLOUR) != 0u ||
+            (u_texfilter.y == 3u && all(plane_subpixel(in.position.xy) == vec2<f32>(0.0)));
+        if exact {
+            let rgb = vec3<u32>(plane_attr(in, 0u, px), plane_attr(in, 1u, px), plane_attr(in, 2u, px));
+            color = vec4<f32>(vec3<f32>(rgb) / 255.0, in.color.a);
         }
-        let r = f32(plane_attr(in, 0u, px)) + plane_delta(in, 0u, sub);
-        let g = f32(plane_attr(in, 1u, px)) + plane_delta(in, 1u, sub);
-        let b = f32(plane_attr(in, 2u, px)) + plane_delta(in, 2u, sub);
-        color = vec4<f32>(clamp(vec3<f32>(r, g, b), vec3<f32>(0.0), vec3<f32>(255.0)) / 255.0, in.color.a);
     }
     if !textured {
         var rgb = color.rgb;

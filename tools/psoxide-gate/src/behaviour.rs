@@ -38,7 +38,9 @@ pub const AREAS: [(&str, u32); 15] = [
     ("mister", 1),
     ("strict", 1),
     // 2: span-drawn polygon triangles cover host samples at scales above 1.
-    ("hw", 2),
+    // 3 is reserved for the upstream sprite UV change.
+    // 4: scaled Gouraud polygons interpolate RGB at covered samples.
+    ("hw", 4),
 ];
 
 /// Version of the journey language: what the gate makes of a journey file (steps, conditions,
@@ -425,7 +427,7 @@ mod tests {
         .areas();
         assert!(busy.contains(&"cd=1".to_string()));
         assert!(busy.contains(&"mdec=1".to_string()));
-        assert!(busy.contains(&"hw=2".to_string()));
+        assert!(busy.contains(&"hw=4".to_string()));
         assert!(!busy.iter().any(|a| a.starts_with("spu=")));
     }
 
