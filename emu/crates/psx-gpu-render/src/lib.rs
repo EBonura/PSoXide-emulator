@@ -3165,6 +3165,72 @@ mod tests {
         }
     }
 
+    /// On thin triangles a native sample outside the covered area used to
+    /// wrap individual colour channels. Exercise both hardware triangles
+    /// and clipped spans against the original, unwrapped colour gradient.
+    #[test]
+    fn scaled_gouraud_slivers_keep_their_vertex_colours() {
+        let Some(mut renderer) = headless_renderer() else {
+            eprintln!("skipping: no headless wgpu adapter");
+            return;
+        };
+        let clip = [0, 0, 319, 239];
+        let colours = [0x081424u32, 0xb86030, 0x183444];
+        for (clipped, tri) in [
+            (false, [(8, 8), (9, 8), (45, 37)]),
+            (true, [(-4, 8), (-3, 8), (36, 38)]),
+        ] {
+            assert_eq!(translator::clipped_edge_has_tie(tri, clip), clipped);
+            for textured in [false, true] {
+                let mut words = line_env();
+                let op = if textured { 0x3400_0000 } else { 0x3000_0000 };
+                // 15-bit (16,16,16) modulates the tint by exactly one.
+                // A constant UV isolates RGB from any change in sampling.
+                let tpage = 8 | (2 << 7);
+                for i in 0..3 {
+                    words.push(colours[i] | if i == 0 { op } else { 0 });
+                    words.push(pack_xy(tri[i]));
+                    if textured {
+                        words.push(if i == 1 { tpage << 16 } else { 0 });
+                    }
+                }
+                for scale in 2..=4 {
+                    renderer.set_internal_scale(scale, None);
+                    run_both_backends(&words, &mut renderer, &[(512, 0, 0x4210)]);
+                    let width = 48 * scale;
+                    let (_, _, rgba) = renderer.read_subrect_rgba8(0, 0, width, width);
+                    let s = scale as i32;
+                    let o = i32::from(s == 3);
+                    let mut checked = 0;
+                    for (y, start, end) in translator::host_sample_spans(tri, scale, clip).unwrap()
+                    {
+                        for x in start..end {
+                            if s == 3 && x % 3 == 1 && y % 3 == 1 {
+                                continue; // Native centre parity is tested separately.
+                            }
+                            // The horizontal base is one PSX pixel wide.
+                            let fy = f64::from(y - o - s * tri[0].1)
+                                / f64::from(s * (tri[2].1 - tri[0].1));
+                            let fx = f64::from(x - o - s * tri[0].0) / f64::from(s)
+                                - fy * f64::from(tri[2].0 - tri[0].0);
+                            for c in 0..3 {
+                                let [a, b, d] = colours.map(|v| f64::from((v >> (8 * c)) & 255));
+                                let want = a + fx * (b - a) + fy * (d - a);
+                                let got = rgba[4 * (y as usize * width as usize + x as usize) + c];
+                                assert!(
+                                (f64::from(got) - want).abs() <= 1.0,
+                                "texture={textured} clip={clipped} {s}x ({x},{y}) channel {c}: saw {got}, want {want}"
+                            );
+                            }
+                            checked += 1;
+                        }
+                    }
+                    assert!(checked > 10);
+                }
+            }
+        }
+    }
+
     /// The centre sub-pixel of every 3x3 block of a 3x target is the CPU's own
     /// sample: the same coverage, the same texel, the same colour. This is the
     /// invariant the gate's HW3 comparison rests on, so it is checked here on

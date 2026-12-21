@@ -15,7 +15,8 @@ use crate::target::{RENDER_FORMAT, VRAM_HEIGHT, VRAM_WIDTH};
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Default, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct HwVertex {
-    /// PSX screen-space coords (post-`draw_offset`).
+    /// PSX screen-space coords (post-`draw_offset`). Scaled row rectangles
+    /// with both `HOST_POSITION` and `PLANE_RGB` use these for Q6 red and green.
     pub pos: [i16; 2],
     /// Tint or per-vertex colour, 0..=255 per channel. Modulates
     /// the sampled texel for textured primitives unless
@@ -23,7 +24,8 @@ pub struct HwVertex {
     pub color: [u8; 4],
     /// Texture UV in PSX texture-page-space, 0..=255 per axis.
     /// `u16` for vertex-attribute alignment; PSX only emits 8-bit
-    /// values today.
+    /// values today. For the Q6 row endpoints above, uv[0] holds blue
+    /// biased by 32768 and the texture coordinates come from the UV planes.
     pub uv: [u16; 2],
     /// Bit-packed per-primitive state. See [`flags`].
     pub flags: u32,
@@ -101,11 +103,11 @@ pub mod flags {
     /// points. Rectangles, fills and line bands are exact-pixel shapes and
     /// stay unshifted.
     pub const CORNER_SAMPLED: u32 = 1 << 28;
-    /// The fragment shader takes the colour from the triangle's attribute
-    /// planes (`HwVertex::planes`), the CPU rasterizer's integer-truncated
-    /// gradient, instead of the host's f32 interpolation of vertex colours.
+    /// The fragment shader uses the CPU colour planes for native samples,
+    /// 3x centres and pixel-colour sprites. Other scaled samples interpolate
+    /// the vertex colours at the point covered by the polygon.
     pub const PLANE_RGB: u32 = 1 << 29;
-    /// The same for the texture coordinates.
+    /// Evaluate texture coordinates with the CPU's UV planes.
     pub const PLANE_UV: u32 = 1 << 30;
     /// The triangle is half of a flat textured quad the CPU draws with its
     /// four-edge walker (a row-wide Q12 UV walk, not a plane); `planes`

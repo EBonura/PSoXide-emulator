@@ -304,12 +304,24 @@ impl Translator {
         };
         if self.scale > 1 {
             if let Some(spans) = host_sample_spans(v, self.scale, clip) {
+                let scale = self.scale as i32;
+                let offset = i32::from(scale == 3);
+                let points = v.map(|(x, y)| (x * scale + offset, y * scale + offset));
                 for (y, x0, x1) in spans {
-                    let corner = |x: i32, y: i32| {
+                    // A span has lost the original triangle's interpolants.
+                    // Rebuild RGB at its two ends for interpolation by the host.
+                    // Host positions and UV planes leave pos and uv free here.
+                    let endpoint = |x: i32| {
                         let mut vertex = tri[0];
-                        vertex.planes[3][3] = host_position_word(x, y);
+                        if vertex.flags & fbits::PLANE_RGB != 0 {
+                            let [r, g, b] = span_rgb_q6(points, &tri, x, y, x0 == x1 - 1);
+                            vertex.pos = [r, g];
+                            vertex.uv[0] = (i32::from(b) + 32768) as u16;
+                        }
                         vertex
                     };
+                    let left = endpoint(x0);
+                    let right = if x1 == x0 + 1 { left } else { endpoint(x1) };
                     for (x, y) in [
                         (x0, y),
                         (x1, y),
@@ -318,7 +330,9 @@ impl Translator {
                         (x0, y + 1),
                         (x1, y + 1),
                     ] {
-                        self.push_vertex_raw(kind, clip, corner(x, y));
+                        let mut vertex = if x == x0 { left } else { right };
+                        vertex.planes[3][3] = host_position_word(x, y);
+                        self.push_vertex_raw(kind, clip, vertex);
                     }
                 }
                 return;
@@ -1465,6 +1479,26 @@ pub(crate) fn clipped_edge_has_tie(v: [(i32, i32); 3], clip: [u16; 4]) -> bool {
             let (x, y) = (a.0 + k * (dx / g), a.1 + k * (dy / g));
             (left..=right).contains(&x) && (top..=bottom).contains(&y)
         })
+    })
+}
+
+/// Evaluate a clipped row at the rectangle boundary, half a sample left of x.
+/// For one-sample spans use the sole covered colour at both ends. Otherwise
+/// each endpoint is at most half a colour step beyond a covered sample, so
+/// [-127.5, 382.5] fits in signed Q6. Use the original colours and positions
+/// since an 8.24 plane cannot represent an arbitrarily steep gradient.
+fn span_rgb_q6(p: [(i32, i32); 3], tri: &[HwVertex; 3], x: i32, y: i32, single: bool) -> [i16; 3] {
+    let edge = |a: usize, b: usize| {
+        let (ax, ay) = p[a];
+        let (bx, by) = p[b];
+        i64::from(bx - ax) * i64::from(2 * (y - ay))
+            - i64::from(by - ay) * i64::from(2 * (x - ax) - i32::from(!single))
+    };
+    let w = [edge(1, 2), edge(2, 0), edge(0, 1)];
+    let area = w[0] + w[1] + w[2];
+    std::array::from_fn(|c| {
+        let sum: i64 = (0..3).map(|i| w[i] * i64::from(tri[i].color[c])).sum();
+        ((sum * 64 + area / 2) / area) as i16
     })
 }
 

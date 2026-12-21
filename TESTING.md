@@ -143,8 +143,8 @@ window, so the persistent target holds what a player would see.
   compares exactly with the CPU pixel, and the other eight are not compared.
   This is not a tolerance. The CPU rasterizer samples a polygon, its colour
   and texture planes at the corner of each native pixel; the hardware renderer
-  shifts polygons by half a native pixel and evaluates the same planes at the
-  sub-pixel it shades, so the centre sample of a block is the CPU's own sample
+  shifts polygons by half a native pixel at 3x and evaluates the same planes at the
+  centre of each block, so the centre sample is the CPU's own sample
   point: same coverage, same texel, same colour, same blend arithmetic. Any
   difference there is a hardware renderer fault, at every scale. The other
   eight sub-pixels are what the upscale adds (finer edges, texel boundaries
@@ -158,6 +158,13 @@ window, so the persistent target holds what a player would see.
   must come from observable primitive/state evidence or an explicit reviewed
   region declaration; historical triangle unions and image gradients are
   insufficient. Invalid geometry, ownership, bounds or provenance fail closed.
+
+The renderer test `scaled_gouraud_slivers_keep_their_vertex_colours` checks
+the extra colour samples that a CPU1 comparison cannot validate. It derives
+the expected colour from the original triangle at each covered sample at
+2x, 3x and 4x, including clipped rows and neutral-texture modulation.
+Run it with `cargo test -p psx-gpu-render scaled_gouraud_slivers` on a host
+with a graphics adapter. The separate CPU parity test covers 3x centres.
 
 `comparison.polygons` records the observed GP0 `opcode`, perimeter-ordered
 native `vertices`, non-overlapping final `visible` pixel runs, `evidence` and
