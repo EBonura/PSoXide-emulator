@@ -20,10 +20,13 @@ use sha2::{Digest, Sha256};
 /// [`table`]: the first is a digest of the conformance rule set, the second
 /// [`JOURNEY_LANGUAGE`].
 pub const AREAS: [(&str, u32); 15] = [
-    ("cpu", 1),
+    // 2: NCLIP sees both CPU-written SXY2 coordinates after one intervening instruction.
+    ("cpu", 3),
     ("gte", 1),
     ("muldiv", 1),
-    ("cd", 1),
+    // 4: Explicit contiguous logical seeks after a double-speed Pause.
+    // 3: Model short inner-disc restarts and missed turns measured on 4F28.
+    ("cd", 4),
     ("spu", 1),
     ("pad", 1),
     ("mdec", 1),
@@ -40,7 +43,8 @@ pub const AREAS: [(&str, u32); 15] = [
     ("strict", 1),
     // 2: span-drawn polygon triangles cover host samples at scales above 1.
     // 3: Sprite rows share UVs only when both hardware triangle planes agree.
-    ("hw", 3),
+    // 4: A primitive sampling pixels drawn earlier in the log reads them from the target.
+    ("hw", 4),
 ];
 
 /// Version of the journey language: what the gate makes of a journey file (steps, conditions,
@@ -425,9 +429,9 @@ mod tests {
             ..Touched::default()
         }
         .areas();
-        assert!(busy.contains(&"cd=1".to_string()));
+        assert!(busy.contains(&"cd=4".to_string()));
         assert!(busy.contains(&"mdec=1".to_string()));
-        assert!(busy.contains(&"hw=3".to_string()));
+        assert!(busy.contains(&"hw=4".to_string()));
         assert!(!busy.iter().any(|a| a.starts_with("spu=")));
     }
 

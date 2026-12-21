@@ -7,6 +7,141 @@ rather than argued about.
 A gap only belongs here once it has been observed on hardware. Suspicions from
 reading code belong in the relevant subsystem doc instead.
 
+## Logical seeks after a data Pause (HWTEST 3.1)
+
+Console recording E87, main payload 19F89E40. The initial 140 sectors
+and the first sector after the jump are followed by 22 contiguous logical
+seeks. The console delivered all 620 sectors without a route flag. Its
+47 unrelated GPU rows completed all 1,128 repetitions. Exclude pair 6
+of the separate gap sweep, whose actual delay was only 3 of 524 lines.
+
+| First data after a contiguous seek, HBlanks | Console | Previous | Revised |
+|---|---:|---:|---:|
+| Median startup | 2275 | 577 | 2255 |
+| Median absolute error | | 1698 | 51.5 |
+| Mean absolute error | | 1417.8 | 603.6 |
+
+These are calibration data from one console. Re-run the console image,
+decode all stages and compare the first field of F0E through F3A at
+stride two. Require all 29 route flags clear, including the seed.
+All 95 pages decoded. The same 229 of 235 case statuses matched.
+
+The active Pause starts a short window independent of the status bit.
+GetStat, SetMode, SetLoc and another idle Pause preserve the window.
+The next SeekL consumes it. The extra delay only applies at double data
+speed, at the next unread sector, below LBA 16384, within eight sector
+periods. The radius and time cutoffs are estimates. The console measured
+first data, so the split between seek completion and ReadN is uncertain.
+This models the median and misses early and late rotations. It leaves
+ordinary ReadN, SeekP, audio and oracle fast reads alone. Save-state
+format 19 includes the Pause timestamp. Memory cards are unchanged.
+
+## Immediate 2x ReadN restarts on the inner disc (HWTEST 3.0)
+
+Run 4F28, binary CRC 6B7FE189, is in
+`docs/hardware-refs/px8-silicon-v3.0-house-4F28.txt`. For each of the
+24 pairs add the Pause, actual gap and first-sector durations. Distances
+are relative to the sector immediately following the old read. Both the
+one-sector and twelve-sector sweeps completed with all flags clear.
+
+| Relative sector | Software gap | Total HBlanks after one sector | After twelve |
+|---|---|---|---|
+| 0 | 32 | 1141 | 1138 |
+| 0 | 105 | 3212 | 1144 |
+| 0 | 262 | 2187 | 2178 |
+| 0 | 524 | 2184 | 2178 |
+| +1 | 0 | 1252 | 1254 |
+| +163 | 0 | 1498 | 2538 |
+| −163 | 0 | 1843 | 1839 |
+| +317 | 0 | 1943 | 4025 |
+| −317 | 0 | 2405 | 2419 |
+
+The 50 contiguous House handoffs again had a median of 1144 HBlanks.
+The old emulator gave 1154. Repeated measurements of the same seek
+can differ by 1040 lines or twice that. Model the earliest observed
+turn with an approximately ten-sector rotation. Delaying the command
+by 262 or 524 lines reliably costs one turn. The exact threshold is
+unresolved. At 105 lines the two trials differ by two turns.
+
+For short implicit seeks, the signed distance shifts the angular slot.
+Half the travel time estimated from the existing SeekL curve sets a lower
+bound on the number of slots, an approximation to test with additional
+distances. The command is still ReadN at double speed. This model is
+limited to the first 1024 sectors and jumps of at most 320 sectors.
+Explicit seeks, initial reads and stream cadence are unchanged. Check
+further radii and repeat each delay before extending it.
+
+### Checking 4F28 against the revised emulator
+
+A cold replay of the v3.0 image (BIN SHA-256 prefix `4bbbbd91f9a57339`)
+at `8d660a7d` produced main CRC `B892C3FC`. The previous build at
+`393c3bf0` produced `2BB30403`. Both used the same 4F28 console sample
+for comparison. This measures fit to the calibration run. Independent
+console coverage is still needed.
+
+| Measurement | Previous | Revised |
+|---|---:|---:|
+| Median absolute error, 24 restart pairs, HBlanks | 887.5 | 17.5 |
+| Mean absolute error for the same pairs | 970.8 | 366.8 |
+| Median absolute error, 50 contiguous House handoffs | 11 | 4 |
+| Contiguous handoffs within 15 HBlanks | 38 | 47 |
+| Exact case status and observed value, out of 235 | 162 | 182 |
+
+The 12-sector lead followed by +317 still costs 4025 HBlanks on the
+console and 1865 in the model. The 105-line gap after a one-sector lead
+costs 3212 and 1145 respectively. These outliers explain why the mean
+error remains large.
+
+### Tracing disc and GPU handoffs
+
+Set `PSOXIDE_TRACE_CD_START=1` before launching the emulator or gate.
+The stderr events show SeekL/SeekP, ReadN/ReadS and Pause. Cycle stamps
+are emulated cycles. The read delay is measured from acknowledgement
+to the scheduled first data event. The previous LBA on a read may
+already reflect an explicit seek. Inspect the preceding seek event for
+the actual head displacement. The sector count on Pause tracks sectors
+delivered by the drive. Ignore idle Pause events when counting transfers.
+
+Set `PSOXIDE_TRACE_GPU_STOP=1` to report 32-bit DMA2 control writes that
+clear START and change direction or sync mode while a list is active.
+The unmodified v3.0 disc produced 119 such writes with the emulator
+walker active, including 47 during the stress stage. The on-disc busy
+counter is sampled only on timeout. A zero there says nothing about
+successful attempts. The console stopped at set A row 10. The trace
+identifies a risky sequence without assigning an unproven memory
+corruption effect to the emulator. Leave both variables unset for
+normal runs.
+
+## Contiguous double-speed CD reads after Pause (2026-12-19)
+
+SCPH-9002, HWTEST v2.28 House run B59F, binary CRC DD9DB672, five pages
+in `docs/hardware-refs/px8-silicon-v2.28-house-B59F.txt`. Use the SDK's
+`psoxide-hwtest house <file>` against the matched emulator capture F5D397FE.
+Within each of the plain and copy trials pair the Pause of request i with
+the first-sector time of i+1 when its LBA equals i's LBA plus received
+count. This excludes the initial reads and the two backwards seeks.
+
+Of 50 such pairs, 45 took 1134–1151 HBlanks, four 2174–2184 and one
+3218. Median 1144.5 on the console, 1415 in the emulator. The separate
+times vary widely. For example, in the plain trial 988 + 158 and
+671 + 476 yield almost the same total. The time after first sector
+through the last sector is already within ten HBlanks for all 54 reads.
+
+Model the dominant phase as eleven double-speed sector periods from
+Pause issue until DataReady. The guest also incurs a small unmeasured
+gap between timers and polls for IRQs. Use only the observed command
+sequence after a completed Pause with no intervening data, seek or mode
+change. Allow up to one sector period for software to send SetLoc and
+ReadN. This cutoff is provisional pending a controlled delay sweep.
+The deterministic model does not add random late rotations. Exercise
+the deadlines with `cargo test -p emulator-core --lib cdrom::`.
+
+Still open: the first read after boot (11042 vs 528 HBlanks), the
+second trial's initial read (826 vs 2914), and both returns from LBA
+981 to 664 (1535 and 1531 vs 4084). Measure controlled head positions
+and idle durations before changing seek or spin-up costs. Neither
+House trial reproduced a console hang.
+
 ## The first complete capture (2026-07-26)
 
 `docs/hardware-refs/px7-silicon-2026-07-26.txt`, HWTEST v1.4, recovered from a
@@ -415,20 +550,59 @@ write side is the remaining suspect. The observed hashes move between
 builds while staying stable within one, which points at content rather
 than timing.
 
-### NCLIP positive-winding anomaly (`0x8B`)
+### NCLIP and projection history (case 139)
 
-The one conformance case still failing in the emulator, and the console
-passes it. The console computes the full cross product in both phases of
-the controlled scene-C replica; the emulator's hazard model substitutes
-an old Y in the settled reference phase, so its two phases disagree.
-Two narrow fixes were tried and reverted: keying the spaced-cadence rule
-on the SXY1->SXY2 gap alone, and restricting history establishment to
-RTPT. Each repaired `0x8B` and broke the small-value settle cases
-`0x74`-`0x78`, which the console passes. The model needs the
-positive-winding anomaly itself, not another calibrated special case.
-The v1.17 discriminators `0xAD`-`0xB0` were added for exactly this and
-their console values are now in hand, including the read-interlock
-result below.
+[HWTEST v3.0 run 4F28](hardware-refs/px8-silicon-v3.0-house-4F28.txt)
+(binary CRC 6B7FE189) and both v2.18 console runs agree across these
+controlled vertex swaps. Numbers below are hexadecimal MAC0 readings.
+
+| Capture | 116–120 | 126–134 | 138 | 139 |
+|---|---|---|---|---|
+| v1.24 console | PASS 64 | 874 | AFE | PASS F3A |
+| v2.18 and v3.0 consoles | FAIL 0 | AC4 | 1026 | PASS 165A |
+| v3.0 emulator before change | PASS 64 | 874 | AFE | FAIL F3A |
+
+Case 139 checks that two readings agree. The full determinant is 0x3E7E.
+Both observed PASS values differ from that, so a pass alone cannot
+establish correct timing. The newer recordings are also why reproducing
+the zero in 116–120 matters even when the guest labels it FAIL.
+
+Only RTPT now establishes projection history. NCLIP retains live history
+but cannot start it. In a CPU-only run, the two early positive products
+can then see both old coordinates throughout the sequence. The CPU
+regression test `nclip_cpu_only_poison_sequence_matches_v3_and_v218`
+checks the swaps, both reads for 139 and the small triangle. The cause
+of the historical split remains unproven.
+
+The separate 4F28 AVSZ3 probes returned 15998, 3898, 15998, 3898 at
+both zero and one NOP. The v2.28 probes below use the same aligned
+instruction bursts and give different answers. The emulator retains
+the v2.28 model here (28/36 reads match 4F28). Repeat both sequences
+in the same boot with controlled preceding state before changing this
+window. The SXYP path in case 173 also remains open.
+
+### Direct SXY2 writes before NCLIP (2026-12-19)
+
+[Run 74D0](hardware-refs/px8-silicon-2026-12-19-v2.28-overlap.txt)
+on an SCPH-9002 returned all four pages, binary CRC 75316B84. The
+v2.28 GTE overlap session used AVSZ3 to clear projection history, then
+issued consecutive MTC2 writes to SXY1 and SXY2. It varied the previous
+SXY2 coordinates and the number of NOPs before NCLIP. Both MAC0 reads
+agreed in every trial.
+
+| NOPs | Hardware MAC0 in prior-coordinate order | Emulator before fix |
+|---|---|---|
+| 0 | 15998, 3898, 17822, 5722 | same |
+| 1 | 15998 in all four trials | 15998, 3898, 17822, 5722 |
+| 2 or 4 | 15998 in all four trials | same |
+
+The CPU now limits stale input products to the adjacent instruction
+when a CPU write replaces CPU-written SXY2 without active projection
+history. The two FIFO controls also gave 15998. The experiment leaves
+timing after RTPT open.
+
+Replay all 18 probes with
+`cargo test -p emulator-core --lib nclip_input_phase_matches_scph_9002`.
 
 ### The CPU does not stall on COP2 reads
 

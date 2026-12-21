@@ -13,6 +13,7 @@
 //! observe the right tpage / draw area.
 
 use crate::decode::{decode_tint, is_raw_texture, is_semi_trans, rgb24_to_bgr15};
+use crate::hazard::{sampled_areas, Area, TileSet};
 use crate::interpreter::{GpuEvent, Interpreter};
 use crate::primitive::BlendMode;
 use emulator_core::gpu::GpuCmdLogEntry;
@@ -31,12 +32,23 @@ pub struct DrawRun {
     pub clip: [u16; 4],
 }
 
+/// Before the run at index `run` of a translated segment, the renderer must
+/// bring `tiles` of the sampler texture up to date from the target: a
+/// primitive from that run on samples pixels drawn earlier in the log.
+#[derive(Clone, Debug)]
+pub(crate) struct Resolve {
+    pub(crate) run: usize,
+    pub(crate) tiles: TileSet,
+}
+
 /// Output of [`Translator::translate`] -- vertices remain in GP0 order
 /// and `runs` describes contiguous draw ranges that share pipeline
 /// state and draw-area clipping.
 pub struct TranslatedFrame<'a> {
     pub vertices: &'a [HwVertex],
     pub runs: &'a [DrawRun],
+    /// In run order. Empty unless the segment samples what it drew.
+    pub(crate) resolves: &'a [Resolve],
 }
 
 impl TranslatedFrame<'_> {
@@ -45,6 +57,15 @@ impl TranslatedFrame<'_> {
         self.vertices.len() as u32
     }
 }
+
+/// Vertex and target alpha byte for a pixel whose VRAM bit 15 (the mask /
+/// STP bit) is clear, and for one where it is set. The target keeps bit 15 in
+/// its alpha so that a pixel resolved back into the sampler texture keeps it
+/// (a 0x0000 texel is transparent, 0x8000 is opaque black, and STP selects
+/// which texels of a semi-transparent primitive blend). 254 rather than 0 for
+/// a set bit keeps the target opaque to anything that composites it.
+pub const ALPHA_BIT15_CLEAR: u8 = 0xff;
+pub const ALPHA_BIT15_SET: u8 = 0xfe;
 
 /// The CPU's `RAW_TEXTURE_TINT` sentinel -- an 8-bit-per-channel
 /// tint of 0x80 is the identity for `modulate_tint`, and the CPU
@@ -87,6 +108,17 @@ pub struct Translator {
     /// third arrives (see `push_vertex`).
     pending: [HwVertex; 3],
     pending_len: usize,
+    /// Alpha byte of every vertex of the primitive being lowered: bit 15 the
+    /// GPU forces into the pixels it writes (GP0(E6h) bit 0; a fill never).
+    mask_alpha: u8,
+    /// Tiles drawn since the sampler texture last matched the target (see
+    /// [`crate::hazard`]). Kept across segments; [`Translator::begin_log`]
+    /// clears it when the renderer resyncs the sampler texture.
+    drawn: TileSet,
+    /// Resolves of the segment being translated, in run order.
+    resolves: Vec<Resolve>,
+    /// The next vertex starts a new run (one follows a resolve).
+    run_break: bool,
 }
 
 impl Translator {
@@ -106,7 +138,29 @@ impl Translator {
             runs: Vec::with_capacity(1024),
             pending: [HwVertex::default(); 3],
             pending_len: 0,
+            mask_alpha: ALPHA_BIT15_CLEAR,
+            drawn: TileSet::default(),
+            resolves: Vec::new(),
+            run_break: false,
         }
+    }
+
+    /// Start a command log: the sampler texture now holds VRAM as it stands,
+    /// so nothing drawn is pending.
+    pub(crate) fn begin_log(&mut self) {
+        self.drawn.clear();
+    }
+
+    /// The tiles drawn since the sampler texture last matched the target.
+    pub(crate) fn drawn(&self) -> &TileSet {
+        &self.drawn
+    }
+
+    /// Mark pixels as drawn outside a primitive (a VRAM copy whose source
+    /// the sampler texture does not hold yet), so that sampling them resolves
+    /// them from the target first.
+    pub(crate) fn mark_drawn(&mut self, area: Area) {
+        self.drawn.insert(area);
     }
 
     /// Current draw-env state (area l/t/r/b, offset x/y) for
@@ -145,12 +199,15 @@ impl Translator {
         self.wireframe = wireframe;
         self.flat.clear();
         self.runs.clear();
+        self.resolves.clear();
+        self.run_break = false;
         for entry in log {
             self.process(entry);
         }
         TranslatedFrame {
             vertices: &self.flat,
             runs: &self.runs,
+            resolves: &self.resolves,
         }
     }
 
@@ -296,15 +353,17 @@ impl Translator {
         }
     }
 
-    fn push_vertex_raw(&mut self, kind: BlendKind, clip: [u16; 4], vertex: HwVertex) {
+    fn push_vertex_raw(&mut self, kind: BlendKind, clip: [u16; 4], mut vertex: HwVertex) {
+        vertex.color[3] = self.mask_alpha;
         let start = self.flat.len() as u32;
-        if let Some(run) = self.runs.last_mut() {
+        if let Some(run) = self.runs.last_mut().filter(|_| !self.run_break) {
             if run.kind == kind && run.clip == clip && run.start + run.count == start {
                 run.count += 1;
                 self.flat.push(vertex);
                 return;
             }
         }
+        self.run_break = false;
         self.runs.push(DrawRun {
             kind,
             start,
@@ -319,6 +378,118 @@ impl Translator {
         let Some(event) = self.interp.interpret(entry) else {
             return;
         };
+        self.mask_alpha = if self.interp.state.mask_set && !matches!(event, GpuEvent::Fill { .. }) {
+            ALPHA_BIT15_SET
+        } else {
+            ALPHA_BIT15_CLEAR
+        };
+        if !self.drawn.is_empty() {
+            self.resolve_sampled_area(&event);
+        }
+        let first_vertex = self.flat.len();
+        self.lower(event);
+        self.mark_drawn_vertices(first_vertex);
+    }
+
+    /// Before a textured primitive that samples tiles drawn earlier in the
+    /// log, end the run and record the resolve of the tiles it meets.
+    fn resolve_sampled_area(&mut self, event: &GpuEvent) {
+        let extremes = |values: &mut dyn Iterator<Item = i32>| {
+            values.fold((i32::MAX, i32::MIN), |(lo, hi), x| (lo.min(x), hi.max(x)))
+        };
+        let (u, v, clut) = match event {
+            // Wireframe draws polygon edges untextured; rectangles stay filled.
+            GpuEvent::TexTri { uv, clut, .. } | GpuEvent::ShadedTexTri { uv, clut, .. }
+                if !self.wireframe =>
+            {
+                (
+                    extremes(&mut uv.iter().map(|t| i32::from(t.0))),
+                    extremes(&mut uv.iter().map(|t| i32::from(t.1))),
+                    *clut,
+                )
+            }
+            GpuEvent::TexQuad { uv, clut, .. } | GpuEvent::ShadedTexQuad { uv, clut, .. }
+                if !self.wireframe =>
+            {
+                (
+                    extremes(&mut uv.iter().map(|t| i32::from(t.0))),
+                    extremes(&mut uv.iter().map(|t| i32::from(t.1))),
+                    *clut,
+                )
+            }
+            GpuEvent::TexRect { uv, clut, w, h, .. } => {
+                let walk = |start: u8, len: u32, flip: bool| {
+                    let (start, len) = (i32::from(start), len.min(256) as i32);
+                    // A flipped rectangle counts down from one past its start, as
+                    // `push_tex_rect` lowers it.
+                    if flip {
+                        (start + 2 - len, start + 1)
+                    } else {
+                        (start, start + len - 1)
+                    }
+                };
+                let state = &self.interp.state;
+                (
+                    walk(uv.0, *w, state.flip_x),
+                    walk(uv.1, *h, state.flip_y),
+                    *clut,
+                )
+            }
+            _ => return,
+        };
+        let mut hit = TileSet::default();
+        for area in sampled_areas(&self.interp.state.tpage, clut, u, v) {
+            self.drawn.take_into(area, &mut hit);
+        }
+        if !hit.is_empty() {
+            self.resolves.push(Resolve {
+                run: self.runs.len(),
+                tiles: hit,
+            });
+            self.run_break = true;
+        }
+    }
+
+    /// Add every pixel the vertices from `first` on can touch to the drawn set:
+    /// their bounding box, widened to whole pixels, inside their clip.
+    fn mark_drawn_vertices(&mut self, first: usize) {
+        let Some(run) = self.runs.last() else {
+            return;
+        };
+        if first >= self.flat.len() {
+            return;
+        }
+        let scale = self.scale as i32;
+        let (mut x0, mut y0, mut x1, mut y1) = (i32::MAX, i32::MAX, i32::MIN, i32::MIN);
+        for v in &self.flat[first..] {
+            let w = v.planes[3][3];
+            let (lo_x, lo_y, hi_x, hi_y) = if w & crate::pipeline::HOST_POSITION != 0 {
+                let (hx, hy) = ((w & 0x7fff) as i32, ((w >> 16) & 0x7fff) as i32);
+                (
+                    hx.div_euclid(scale),
+                    hy.div_euclid(scale),
+                    (hx + scale - 1).div_euclid(scale),
+                    (hy + scale - 1).div_euclid(scale),
+                )
+            } else {
+                let (x, y) = (i32::from(v.pos[0]), i32::from(v.pos[1]));
+                (x, y, x, y)
+            };
+            x0 = x0.min(lo_x);
+            y0 = y0.min(lo_y);
+            x1 = x1.max(hi_x);
+            y1 = y1.max(hi_y);
+        }
+        let [left, top, right, bottom] = run.clip.map(i32::from);
+        let (x0, y0) = (x0.max(left), y0.max(top));
+        let (x1, y1) = (x1.min(right), y1.min(bottom));
+        if x0 <= x1 && y0 <= y1 {
+            self.drawn
+                .insert_pixels(x0 as u32, y0 as u32, x1 as u32, y1 as u32);
+        }
+    }
+
+    fn lower(&mut self, event: GpuEvent) {
         self.polygon = matches!(
             event,
             GpuEvent::MonoTri { .. }

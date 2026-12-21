@@ -56,6 +56,7 @@
 // below) -- everything else is plumbing the frontend never touches.
 pub(crate) mod decode;
 mod from_ot;
+pub(crate) mod hazard;
 pub(crate) mod interpreter;
 pub(crate) mod pipeline;
 pub(crate) mod primitive;
@@ -76,9 +77,10 @@ pub use replay::ComputeBackend;
 pub use target::{VRAM_HEIGHT, VRAM_WIDTH};
 pub use translator::Translator;
 
+use hazard::{Area, TileSet};
 use pipeline::{HwPipeline, HwVertex};
 use target::{RenderTarget, MAX_SCALE};
-use translator::DrawRun;
+use translator::{DrawRun, Resolve, ALPHA_BIT15_CLEAR, ALPHA_BIT15_SET};
 
 use emulator_core::gpu::GpuCmdLogEntry;
 use emulator_core::Gpu;
@@ -99,6 +101,13 @@ pub struct HwRenderer {
     target: RenderTarget,
     translator: Translator,
     texture_words: Vec<u16>,
+    /// Tiles where the sampler texture holds pixels resolved from the target
+    /// during the last command log rather than `texture_words`. The next
+    /// [`HwRenderer::sync_texture_from_vram`] uploads them from CPU VRAM.
+    resolved: TileSet,
+    /// The resolve pass's bind group and the internal scale it was made for
+    /// (it reads the target's view, which a scale change replaces).
+    resolve_bind_group: Option<(u32, wgpu::BindGroup)>,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -145,6 +154,8 @@ impl HwRenderer {
             target,
             translator: Translator::new(),
             texture_words: vec![0; (VRAM_WIDTH * VRAM_HEIGHT) as usize],
+            resolved: TileSet::default(),
+            resolve_bind_group: None,
         }
     }
 
@@ -160,6 +171,8 @@ impl HwRenderer {
             target,
             translator: Translator::new(),
             texture_words: vec![0; (VRAM_WIDTH * VRAM_HEIGHT) as usize],
+            resolved: TileSet::default(),
+            resolve_bind_group: None,
         }
     }
 
@@ -237,9 +250,12 @@ impl HwRenderer {
     /// VRAM-style persistence holds across frames. `vram_words` is
     /// the CPU rasterizer's VRAM snapshot from the start of this
     /// `cmd_log`; CPU→VRAM uploads and VRAM copies update the shader
-    /// source texture as the command stream is replayed.
+    /// source texture as the command stream is replayed, and a textured
+    /// primitive that samples pixels drawn earlier in the log first has them
+    /// resolved from the target into it (see [`hazard`]).
     pub fn render_frame(&mut self, gpu: &Gpu, cmd_log: &[GpuCmdLogEntry], vram_words: &[u16]) {
         self.sync_texture_from_vram(vram_words);
+        self.translator.begin_log();
         // The dither path maps fragments back to PSX-native pixels, so
         // the shader needs the current internal scale.
         self.pipeline
@@ -285,27 +301,157 @@ impl HwRenderer {
 
         self.translator.set_internal_scale(self.target.scale());
         let frame = self.translator.translate_with_wireframe(cmd_log, wireframe);
-        if frame.total() > 0 {
-            // The entry cap above bounds a segment's commands, not its vertex bytes: a chunk of
-            // vertex-heavy entries could still need a buffer past the device's limit (a 512 MiB
-            // request against 256 MiB in long headless runs, 2026-11-21). Draw it through
-            // windows that each fit; they run in order into the persistent target.
-            let max_bytes = self.device.limits().max_buffer_size;
-            let max_vertices = vertex_window(max_bytes, std::mem::size_of::<HwVertex>() as u64);
-            for (range, runs) in vertex_windows(frame.runs, frame.vertices.len(), max_vertices) {
-                self.pipeline.upload_vertices(
+        if frame.total() == 0 && frame.resolves.is_empty() {
+            return;
+        }
+        // The entry cap above bounds a segment's commands, not its vertex bytes: a chunk of
+        // vertex-heavy entries could still need a buffer past the device's limit (a 512 MiB
+        // request against 256 MiB in long headless runs, 2026-11-21). Draw it through
+        // windows that each fit; they run in order into the persistent target.
+        let max_bytes = self.device.limits().max_buffer_size;
+        let max_vertices = vertex_window(max_bytes, std::mem::size_of::<HwVertex>() as u64);
+        if frame.resolves.is_empty() || frame.vertices.len() > max_vertices {
+            // Runs between resolves draw as one group through upload windows.
+            // A segment that samples nothing it drew is one group, drawn as
+            // before this module existed.
+            let mut first = 0;
+            let mut pending: &[Resolve] = frame.resolves;
+            loop {
+                let last = pending.first().map_or(frame.runs.len(), |r| r.run);
+                let group = &frame.runs[first..last];
+                if let (Some(a), Some(b)) = (group.first(), group.last()) {
+                    let base = a.start as usize;
+                    let end = (b.start + b.count) as usize;
+                    let rebased: Vec<DrawRun> = group
+                        .iter()
+                        .map(|r| DrawRun {
+                            start: r.start - a.start,
+                            ..*r
+                        })
+                        .collect();
+                    for (range, runs) in vertex_windows(&rebased, end - base, max_vertices) {
+                        self.pipeline.upload_vertices(
+                            &self.device,
+                            &self.queue,
+                            bytemuck::cast_slice(
+                                &frame.vertices[base + range.start..base + range.end],
+                            ),
+                        );
+                        Self::draw_runs(
+                            &self.device,
+                            &self.queue,
+                            &self.pipeline,
+                            &self.target,
+                            &runs,
+                        );
+                    }
+                }
+                let Some((resolve, rest)) = pending.split_first() else {
+                    break;
+                };
+                let bind_group = Self::resolve_bind_group(
+                    &mut self.resolve_bind_group,
                     &self.device,
-                    &self.queue,
-                    bytemuck::cast_slice(&frame.vertices[range]),
-                );
-                Self::draw_runs(
-                    &self.device,
-                    &self.queue,
                     &self.pipeline,
                     &self.target,
-                    &runs,
                 );
+                let mut encoder =
+                    self.device
+                        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                            label: Some("psx-hw-resolve-encoder"),
+                        });
+                Self::encode_resolve(&mut encoder, &self.pipeline, bind_group, &resolve.tiles);
+                self.queue.submit(Some(encoder.finish()));
+                self.resolved.union_with(&resolve.tiles);
+                first = last;
+                pending = rest;
             }
+            return;
+        }
+        // The segment samples what it drew and fits one upload: every group's
+        // draw pass and every resolve pass go in one encoder, in log order.
+        self.pipeline.upload_vertices(
+            &self.device,
+            &self.queue,
+            bytemuck::cast_slice(frame.vertices),
+        );
+        let bind_group = Self::resolve_bind_group(
+            &mut self.resolve_bind_group,
+            &self.device,
+            &self.pipeline,
+            &self.target,
+        );
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("psx-hw-renderer-encoder"),
+            });
+        let mut first = 0;
+        for resolve in frame.resolves {
+            Self::encode_runs(
+                &mut encoder,
+                &self.pipeline,
+                &self.target,
+                &frame.runs[first..resolve.run],
+            );
+            Self::encode_resolve(&mut encoder, &self.pipeline, bind_group, &resolve.tiles);
+            self.resolved.union_with(&resolve.tiles);
+            first = resolve.run;
+        }
+        Self::encode_runs(
+            &mut encoder,
+            &self.pipeline,
+            &self.target,
+            &frame.runs[first..],
+        );
+        self.queue.submit(Some(encoder.finish()));
+    }
+
+    /// The resolve pass's bind group for the target's current view.
+    fn resolve_bind_group<'a>(
+        cache: &'a mut Option<(u32, wgpu::BindGroup)>,
+        device: &wgpu::Device,
+        pipeline: &HwPipeline,
+        target: &RenderTarget,
+    ) -> &'a wgpu::BindGroup {
+        let scale = target.scale();
+        if cache.as_ref().is_none_or(|(s, _)| *s != scale) {
+            *cache = Some((
+                scale,
+                pipeline.resolve_bind_group(device, target.render_view()),
+            ));
+        }
+        &cache.as_ref().expect("just filled").1
+    }
+
+    /// Record a pass copying the target's pixels in `tiles` into the sampler
+    /// texture as VRAM words (`shaders/resolve.wgsl`), after the passes
+    /// recorded before it.
+    fn encode_resolve(
+        encoder: &mut wgpu::CommandEncoder,
+        pipeline: &HwPipeline,
+        bind_group: &wgpu::BindGroup,
+        tiles: &TileSet,
+    ) {
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("psx-hw-resolve-pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: pipeline.vram_view(),
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+        });
+        pass.set_pipeline(pipeline.resolve_pipeline());
+        pass.set_bind_group(0, bind_group, &[]);
+        for [x, y, w, h] in tiles.rects() {
+            pass.set_scissor_rect(x, y, w, h);
+            pass.draw(0..3, 0..1);
         }
     }
 
@@ -361,45 +507,57 @@ impl HwRenderer {
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("psx-hw-renderer-encoder"),
         });
-        {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("psx-hw-renderer-pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: target.render_view(),
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        // PSX VRAM is persistent -- never clear.
-                        load: wgpu::LoadOp::Load,
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-            });
-            pass.set_bind_group(0, pipeline.bind_group(), &[]);
-            pass.set_vertex_buffer(0, pipeline.vertex_buffer().slice(..));
-
-            let scale = target.scale();
-            let (target_w, target_h) = target.size();
-            for run in runs {
-                if run.count == 0 || run.clip[0] > run.clip[2] || run.clip[1] > run.clip[3] {
-                    continue;
-                }
-                let x = run.clip[0] as u32 * scale;
-                let y = run.clip[1] as u32 * scale;
-                let right = ((run.clip[2] as u32 + 1) * scale).min(target_w);
-                let bottom = ((run.clip[3] as u32 + 1) * scale).min(target_h);
-                if right <= x || bottom <= y {
-                    continue;
-                }
-                pass.set_scissor_rect(x, y, right - x, bottom - y);
-                pass.set_pipeline(pipeline.pipeline(run.kind));
-                pass.set_blend_constant(pipeline.blend_constant(run.kind));
-                pass.draw(run.start..(run.start + run.count), 0..1);
-            }
-        }
+        Self::encode_runs(&mut encoder, pipeline, target, runs);
         queue.submit(Some(encoder.finish()));
+    }
+
+    /// Record one pass drawing `runs` (vertex ranges of the uploaded buffer)
+    /// into the target.
+    fn encode_runs(
+        encoder: &mut wgpu::CommandEncoder,
+        pipeline: &HwPipeline,
+        target: &RenderTarget,
+        runs: &[DrawRun],
+    ) {
+        if runs.is_empty() {
+            return;
+        }
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("psx-hw-renderer-pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: target.render_view(),
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    // PSX VRAM is persistent -- never clear.
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+        });
+        pass.set_bind_group(0, pipeline.bind_group(), &[]);
+        pass.set_vertex_buffer(0, pipeline.vertex_buffer().slice(..));
+
+        let scale = target.scale();
+        let (target_w, target_h) = target.size();
+        for run in runs {
+            if run.count == 0 || run.clip[0] > run.clip[2] || run.clip[1] > run.clip[3] {
+                continue;
+            }
+            let x = run.clip[0] as u32 * scale;
+            let y = run.clip[1] as u32 * scale;
+            let right = ((run.clip[2] as u32 + 1) * scale).min(target_w);
+            let bottom = ((run.clip[3] as u32 + 1) * scale).min(target_h);
+            if right <= x || bottom <= y {
+                continue;
+            }
+            pass.set_scissor_rect(x, y, right - x, bottom - y);
+            pass.set_pipeline(pipeline.pipeline(run.kind));
+            pass.set_blend_constant(pipeline.blend_constant(run.kind));
+            pass.draw(run.start..(run.start + run.count), 0..1);
+        }
     }
 
     fn mirror_vram_image_op(&mut self, entry: &GpuCmdLogEntry, vram_words: &[u16]) {
@@ -428,6 +586,16 @@ impl HwRenderer {
 
         self.copy_texture_words_wrapped(sx, sy, dx, dy, w, h);
         self.upload_texture_words_rect(dx, dy, w, h);
+        // `texture_words` does not hold pixels drawn or resolved during this
+        // log, so the sampler copy above is stale where the source has them.
+        // The target copy below is right: let a later sample of the
+        // destination resolve it from there, and resync it next log.
+        let src = Area::rect(sx, sy, w, h);
+        if self.translator.drawn().intersects(src) || self.resolved.intersects(src) {
+            let dst = Area::rect(dx, dy, w, h);
+            self.translator.mark_drawn(dst);
+            self.resolved.insert(dst);
+        }
 
         let scale = self.target.scale();
         let out_w = w * scale;
@@ -597,21 +765,18 @@ impl HwRenderer {
         }
         let width = VRAM_WIDTH as usize;
         let rows = VRAM_HEIGHT as usize;
-        let mut y = 0;
-        while y < rows {
+        // Tiles the last log resolved from the target hold what the target
+        // held, not `texture_words`: their columns go up whether or not CPU
+        // VRAM changed there.
+        let resolved = std::mem::take(&mut self.resolved);
+        let forced = |y: usize| resolved.row_span(y as u32 / hazard::TILE);
+        // The changed (or forced) columns of row `y`, as `lo..hi`.
+        let span = |old: &[u16], new: &[u16], y: usize| {
             let row = y * width..(y + 1) * width;
-            if self.texture_words[row.clone()] == vram_words[row] {
-                y += 1;
-                continue;
-            }
-            let first = y;
-            let (mut x0, mut x1) = (width, 0);
-            while y < rows {
-                let row = y * width..(y + 1) * width;
-                let (old, new) = (&self.texture_words[row.clone()], &vram_words[row]);
-                let Some(lo) = old.iter().zip(new).position(|(a, b)| a != b) else {
-                    break;
-                };
+            let (old, new) = (&old[row.clone()], &new[row]);
+            // Whole-row equality first: it is a memcmp, and most rows match.
+            let diff = (old != new).then(|| {
+                let lo = old.iter().zip(new).position(|(a, b)| a != b).unwrap_or(0);
                 let hi = width
                     - old
                         .iter()
@@ -619,6 +784,28 @@ impl HwRenderer {
                         .zip(new.iter().rev())
                         .position(|(a, b)| a != b)
                         .unwrap_or(0);
+                (lo, hi)
+            });
+            match (diff, forced(y)) {
+                (Some((lo, hi)), Some((a, b))) => Some((lo.min(a as usize), hi.max(b as usize))),
+                (Some(d), None) => Some(d),
+                (None, Some((a, b))) => Some((a as usize, b as usize)),
+                (None, None) => None,
+            }
+        };
+        let mut y = 0;
+        while y < rows {
+            let Some((lo, hi)) = span(&self.texture_words, vram_words, y) else {
+                y += 1;
+                continue;
+            };
+            let first = y;
+            let (mut x0, mut x1) = (lo, hi);
+            y += 1;
+            while y < rows {
+                let Some((lo, hi)) = span(&self.texture_words, vram_words, y) else {
+                    break;
+                };
                 x0 = x0.min(lo);
                 x1 = x1.max(hi);
                 y += 1;
@@ -674,6 +861,11 @@ impl HwRenderer {
 
     fn upload_texture_words_rect(&self, x: u32, y: u32, w: u32, h: u32) {
         let words = &self.texture_words;
+        if x + w <= VRAM_WIDTH && y + h <= VRAM_HEIGHT {
+            self.pipeline
+                .upload_vram_rect(&self.queue, x, y, w, h, words);
+            return;
+        }
         self.pipeline
             .upload_vram_rect_wrapped(&self.queue, x, y, w, h, |col, row| {
                 let xx = (x + col) & (VRAM_WIDTH - 1);
@@ -863,7 +1055,11 @@ fn bgr15_to_rgba8(pixel: u16) -> [u8; 4] {
         (r5 << 3) | (r5 >> 2),
         (g5 << 3) | (g5 >> 2),
         (b5 << 3) | (b5 >> 2),
-        0xff,
+        if pixel & 0x8000 != 0 {
+            ALPHA_BIT15_SET
+        } else {
+            ALPHA_BIT15_CLEAR
+        },
     ]
 }
 
@@ -3175,6 +3371,244 @@ mod tests {
     /// shift of the quad, no neighbouring texel read at its edges. Flat
     /// textured quads (the four-edge walker), Gouraud textured quads with a
     /// neutral tint and flat mono quads, all with 1:1 texels, some flipped.
+    /// GP0 words that draw a picture and then sample it in the same command
+    /// log, the way a game darkens the screen under a text box: the picture
+    /// drawn back over itself as tinted, dithered 15-bit textured quads, on
+    /// both framebuffer pages (y 0 and y 256). The picture holds a 0x0000
+    /// black (transparent to a texture), a 0x8000 black from GP0(E6h) mask
+    /// setting, and a sprite of STP texels. Then a semi-transparent copy of
+    /// it elsewhere (STP texels blend, the rest stay opaque), a 15-bit page
+    /// at x 960 whose U runs past VRAM's right edge into a picture at x 0,
+    /// and a 4-bit sprite whose CLUT row was drawn earlier in the log.
+    fn sample_what_was_drawn_words() -> Vec<u32> {
+        let uv = |u: u32, v: u32| u | (v << 8);
+        let xy = |x: i32, y: i32| pack_xy((x, y));
+        let mut w = vec![
+            0xe300_0000,
+            0xe400_0000 | 1023 | (511 << 10),
+            0xe500_0000,
+            0xe600_0000,
+        ];
+        for page_y in [0i32, 256] {
+            let (y0, y1) = (page_y + 16, page_y + 80);
+            w.extend([0xe100_0000]);
+            // Gouraud background, undithered.
+            w.extend([
+                0x3800_20f0,
+                xy(16, y0),
+                0x00f0_2010,
+                xy(112, y0),
+                0x0010_f080,
+                xy(16, y1),
+                0x0080_80f8,
+                xy(112, y1),
+            ]);
+            // 0x0000 black, then 0x8000 black with mask setting on.
+            w.extend([0x6000_0000, xy(16, y0), 16 | (16 << 16)]);
+            w.extend([
+                0xe600_0001,
+                0x6000_0000,
+                xy(32, y0),
+                16 | (16 << 16),
+                0xe600_0000,
+            ]);
+            // Raw 8x8 sprite of the seeded 15-bit texture at (512, 0).
+            w.extend([0xe100_0000 | 8 | (2 << 7)]);
+            w.extend([0x6500_0000, xy(48, y0), uv(0, 0), 8 | (8 << 16)]);
+            // Darken: the picture drawn over itself, tint 0x40, dithered.
+            let tpage = (if page_y == 0 { 0 } else { 0x10 }) | (2 << 7);
+            let v0 = (y0 - page_y) as u32;
+            let v1 = (y1 - page_y) as u32;
+            w.extend([0xe100_0200 | tpage]);
+            w.extend([
+                0x2c40_4040,
+                xy(16, y0),
+                uv(16, v0),
+                xy(112, y0),
+                uv(112, v0) | (tpage << 16),
+                xy(16, y1),
+                uv(16, v1),
+                xy(112, y1),
+                uv(112, v1),
+            ]);
+            w.extend([0xe100_0000]);
+        }
+        // A grey background, then the darkened page-0 picture copied onto it
+        // as a raw semi-transparent (average) sprite.
+        w.extend([0x6040_4040, xy(200, 16), 96 | (64 << 16)]);
+        w.extend([0xe100_0000 | (2 << 7)]);
+        w.extend([0x6700_0000, xy(200, 16), uv(16, 16), 96 | (64 << 16)]);
+        // A picture at x 0..31, sampled through the page at x 960 (U 64..95).
+        w.extend([
+            0x3800_00ff,
+            xy(0, 100),
+            0x0000_ff00,
+            xy(32, 100),
+            0x00ff_0000,
+            xy(0, 132),
+            0x00ff_ffff,
+            xy(32, 132),
+        ]);
+        w.extend([0xe100_0000 | 15 | (2 << 7)]);
+        w.extend([0x6500_0000, xy(300, 100), uv(64, 100), 32 | (32 << 16)]);
+        // A CLUT row drawn as a 16 x 1 Gouraud line of rectangles, then a 4-bit
+        // sprite of the seeded indices at (576, 0) through it.
+        for i in 0..16u32 {
+            w.extend([
+                0x6000_0000 | (i * 0x0f_0d_0b),
+                xy(640 + i as i32, 300),
+                1 | (1 << 16),
+            ]);
+        }
+        w.extend([0xe100_0000 | 9]);
+        w.extend([
+            0x6500_0000,
+            xy(400, 100),
+            uv(0, 0) | ((40 | (300 << 6)) << 16),
+            16 | (8 << 16),
+        ]);
+        w
+    }
+
+    /// VRAM seed for [`sample_what_was_drawn_words`]: an 8x8 15-bit texture
+    /// at (512, 0) with STP texels, a 0x8000 black and a 0x0000 hole, and
+    /// 4-bit indices at (576, 0).
+    fn sample_what_was_drawn_seed() -> Vec<(u16, u16, u16)> {
+        let mut seed = Vec::new();
+        for y in 0..8u16 {
+            for x in 0..8u16 {
+                let c = match (x + y) % 4 {
+                    0 => 0x8000 | (x * 4) | ((y * 4) << 5) | (31 << 10),
+                    1 => 0x8000,
+                    2 => 0,
+                    _ => 0x7c00 | x | (y << 5),
+                };
+                seed.push((512 + x, y, c));
+            }
+            for x in 0..4u16 {
+                let n = |k: u16| (x * 4 + k + y) & 0xf;
+                seed.push((576 + x, y, n(0) | (n(1) << 4) | (n(2) << 8) | (n(3) << 12)));
+            }
+        }
+        seed
+    }
+
+    /// Run the log on the CPU and on `renderer` (its target first synced to
+    /// the starting VRAM), and list every VRAM pixel whose hardware word
+    /// (colour codes and bit 15, read at the CPU's sample point of each
+    /// block) differs from the CPU's.
+    fn sample_what_was_drawn_diffs(renderer: &mut HwRenderer) -> Vec<(u32, u32, u16, u16)> {
+        let mut cpu = Gpu::new();
+        for (x, y, v) in sample_what_was_drawn_seed() {
+            cpu.vram.set_pixel(x, y, v);
+        }
+        let start_vram = cpu.vram.words().to_vec();
+        renderer.sync_target_from_vram(&start_vram);
+        cpu.enable_cmd_log();
+        for w in sample_what_was_drawn_words() {
+            cpu.gp0_push(w);
+        }
+        renderer.render_frame(&cpu, &cpu.cmd_log, &start_vram);
+        let s = renderer.internal_scale();
+        let c = if s == 3 { 1 } else { 0 };
+        let (tw, _, rgba) = renderer.read_pixels_rgba8();
+        let mut diffs = Vec::new();
+        for y in 0..VRAM_HEIGHT {
+            for x in 0..VRAM_WIDTH {
+                let i = (((y * s + c) * tw + x * s + c) * 4) as usize;
+                let p = &rgba[i..i + 4];
+                let hw = u16::from(p[0] >> 3)
+                    | (u16::from(p[1] >> 3) << 5)
+                    | (u16::from(p[2] >> 3) << 10)
+                    | if p[3] == ALPHA_BIT15_SET { 0x8000 } else { 0 };
+                let want = cpu.vram.get_pixel(x as u16, y as u16);
+                if hw != want {
+                    diffs.push((x, y, want, hw));
+                }
+            }
+        }
+        diffs
+    }
+
+    #[test]
+    fn primitives_sample_pixels_drawn_earlier_in_the_log() {
+        let Some(mut renderer) = headless_renderer() else {
+            eprintln!("skipping: no headless wgpu adapter");
+            return;
+        };
+        // The log must exercise what it claims: the CPU result differs from
+        // the picture as first drawn, so a stale sample would show.
+        let mut cpu = Gpu::new();
+        for (x, y, v) in sample_what_was_drawn_seed() {
+            cpu.vram.set_pixel(x, y, v);
+        }
+        for w in sample_what_was_drawn_words() {
+            cpu.gp0_push(w);
+        }
+        for (x, y, why) in [
+            (60, 60, "darkened page 0"),
+            (60, 316, "darkened page 1"),
+            (232, 48, "semi-transparent copy"),
+            (310, 110, "page wrapped past x 1023"),
+        ] {
+            assert_ne!(cpu.vram.get_pixel(x, y), 0, "{why} drew nothing on the CPU");
+        }
+        assert_eq!(cpu.vram.get_pixel(40, 20), 0x8000, "mask-set black");
+        for scale in [1, 3] {
+            renderer.set_internal_scale(scale, None);
+            let diffs = sample_what_was_drawn_diffs(&mut renderer);
+            assert!(
+                diffs.is_empty(),
+                "scale {scale}: {} VRAM words differ from the CPU, first (x, y, cpu, hw): {:04x?}",
+                diffs.len(),
+                &diffs[..diffs.len().min(8)]
+            );
+        }
+    }
+
+    /// The sampler texture keeps what a log resolved into it only for that
+    /// log: the next one samples CPU VRAM there again, even where CPU VRAM
+    /// equals what the renderer last uploaded.
+    #[test]
+    fn a_resolved_tile_reverts_to_cpu_vram_on_the_next_log() {
+        let Some(mut renderer) = headless_renderer() else {
+            eprintln!("skipping: no headless wgpu adapter");
+            return;
+        };
+        assert!(sample_what_was_drawn_diffs(&mut renderer).is_empty());
+        assert!(!renderer.resolved.is_empty(), "the log resolved nothing");
+        // The next log starts from the previous log's starting VRAM (the
+        // picture's area empty again), the copy the sampler texture was
+        // diffed against; it must sample that, not the resolved picture.
+        let mut cpu = Gpu::new();
+        for (x, y, v) in sample_what_was_drawn_seed() {
+            cpu.vram.set_pixel(x, y, v);
+        }
+        let start_vram = cpu.vram.words().to_vec();
+        renderer.sync_target_from_vram(&start_vram);
+        cpu.enable_cmd_log();
+        // Raw sprite copying (16,16) 64x32 to (600,300).
+        for w in [
+            0xe300_0000,
+            0xe400_0000 | 1023 | (511 << 10),
+            0xe500_0000,
+            0xe100_0000 | (2 << 7),
+            0x6500_0000,
+            pack_xy((600, 300)),
+            16 | (16 << 8),
+            64 | (32 << 16),
+        ] {
+            cpu.gp0_push(w);
+        }
+        renderer.render_frame(&cpu, &cpu.cmd_log, &start_vram);
+        assert!(renderer.resolved.is_empty());
+        let (_, _, rgba) = renderer.read_subrect_rgba8(600, 300, 64, 32);
+        for (i, got) in rgba.chunks_exact(4).enumerate() {
+            let (x, y) = (600 + (i % 64) as u16, 300 + (i / 64) as u16);
+            assert_eq!(got, bgr15_to_rgba8(cpu.vram.get_pixel(x, y)), "({x},{y})");
+        }
+    }
+
     #[test]
     fn axis_aligned_quads_enlarge_exactly_at_scale() {
         let Some(mut renderer) = headless_renderer() else {

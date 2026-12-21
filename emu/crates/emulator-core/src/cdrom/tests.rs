@@ -2462,3 +2462,139 @@ fn a_restored_drive_ticks_once_to_learn_its_idle_bound() {
     assert_eq!(restored.idle_until(), restored.compute_idle_until());
     assert_eq!(restored.idle_until(), cd.idle_until());
 }
+
+// Exercise the controller, not just the timing formula: the measured interval
+// runs from Pause through INT2, SetLoc and the first resumed DataReady.
+fn resume_after_pause(mode: u8, sectors: u32, advance: i32, idle: u64, command: u8) -> (u64, u64) {
+    let mut cd = CdRom::new();
+    cd.insert_disc(Some(long_data_disc()));
+    let start = read_and_deliver(&mut cd, mode, 650, sectors) + 4_000;
+    let done = start + pause_to_second_response(&mut cd, start);
+    assert!(cd.tick(done + 1));
+    cd.irq_flag = 0;
+    let (m, s, f) = lba_to_msf((650 + sectors).checked_add_signed(advance).unwrap());
+    for v in [m, s, f] {
+        cd.push_param(bin_to_bcd(v));
+    }
+    let loc = done + idle;
+    cd.queue_command(0x02, loc);
+    let read = loc + FIRST_RESPONSE_WITH_MEDIA_CYCLES + 1;
+    assert!(cd.tick(read));
+    cd.irq_flag = 0;
+    cd.queue_command(command, read);
+    let ack = read + FIRST_RESPONSE_WITH_MEDIA_CYCLES;
+    let ready = completion_deadline(&mut cd, ack, IrqType::DataReady).unwrap();
+    (ready - start, ready - ack - 1)
+}
+
+#[test]
+fn immediate_contiguous_readn_shares_the_pause_budget() {
+    // v2.28 B59F, 45/50 consecutive pairs within 1134..1151 HBlanks.
+    // Allow command issue and polling differences of 1/4 of a sector.
+    let period = CD_READ_TIME / 2;
+    for sectors in [1, 2, 3, 8, 21, 52, 77] {
+        let (total, _) = resume_after_pause(0x80, sectors, 0, 2000, 0x06);
+        assert!(
+            total.abs_diff(11 * period) < period / 4,
+            "{sectors}: {total}"
+        );
+    }
+}
+
+#[test]
+fn ordinary_read_timing_outside_the_measured_contiguous_case() {
+    for (mode, advance, idle, cmd) in [
+        (0x80, 330, 2000, 0x06),
+        (0x80, 0, 3 * CD_READ_TIME, 0x06),
+        (0x80, 0, 2000, 0x1b),
+        (0xc0, 0, 2000, 0x06),
+        (0, 0, 2000, 0x06),
+    ] {
+        let (_, delay) = resume_after_pause(mode, 21, advance, idle, cmd);
+        let first = if mode == 0 {
+            3 * CD_READ_TIME
+        } else {
+            3 * CD_READ_TIME / 2
+        };
+        assert_eq!(delay, first + seek_cycles(advance.unsigned_abs()));
+    }
+}
+
+#[test]
+fn paused_inner_disc_reads_follow_the_measured_angular_windows() {
+    // 4F28 times from Pause through the next DataReady, in NTSC lines.
+    // Use the earliest observed turn and allow one sector of phase error.
+    let period = CD_READ_TIME / 2;
+    for (sectors, advance, lines) in [
+        (1, 1, 1252),
+        (12, 1, 1254),
+        (1, 163, 1498),
+        (1, -163, 1843),
+        (12, -163, 1839),
+        (1, 317, 1943),
+        (1, -317, 2405),
+        (12, -317, 2419),
+    ] {
+        let (total, _) = resume_after_pause(0x80, sectors, advance, 2000, 0x06);
+        assert!(total.abs_diff(lines * 2150) < period, "{advance}: {total}");
+    }
+    for sectors in [1, 12] {
+        for (gap, lines) in [(32, 1141), (105, 1144), (262, 2187), (524, 2184)] {
+            let (total, _) = resume_after_pause(0x80, sectors, 0, gap * 2150, 0x06);
+            assert!(total.abs_diff(lines * 2150) < period / 4, "{gap}: {total}");
+        }
+    }
+    assert_eq!(resumed_read_budget(2000, 2001, 0), None);
+    assert_eq!(resumed_read_budget(2000, 2000, 0), Some(11 * period));
+    assert_eq!(resumed_read_budget(700, 750, period * 2), None);
+}
+
+#[test]
+fn logical_restart_survives_status_poll_and_idle_pause_once() {
+    let mut cd = CdRom::new();
+    cd.insert_disc(Some(long_data_disc()));
+    let start = read_and_deliver(&mut cd, 0x80, 650, 3) + 4000;
+    pause_to_second_response(&mut cd, start);
+    cd.queue_command(0x01, start + 40000);
+    cd.tick(start + 70000);
+    cd.irq_flag = 0;
+    pause_to_second_response(&mut cd, start + 80000);
+    let mut restored: CdRom = postcard::from_bytes(&postcard::to_allocvec(&cd).unwrap()).unwrap();
+    assert_eq!(restored.paused_data_at, Some(start));
+    let (m, s, f) = lba_to_msf(653);
+    restored.setloc_msf = (bin_to_bcd(m), bin_to_bcd(s), bin_to_bcd(f));
+    restored.last_command = 0x15;
+    restored.scheduling_cycle = start + 150000;
+    restored.pending.clear();
+    restored.cmd_seek();
+    let delay = |drive: &CdRom| drive.pending[0].followup.as_ref().unwrap().delay;
+    assert_eq!(delay(&restored), seek_cycles(0) + EXPLICIT_RESTART_EXTRA);
+    restored.pending.clear();
+    restored.cmd_seek();
+    assert_eq!(delay(&restored), seek_cycles(0));
+}
+
+#[test]
+fn unrelated_seeks_retain_the_normal_curve() {
+    for (command, mode, from, to, age) in [
+        (0x16, 0x80, 651, 651, 1000),
+        (0x15, 0, 651, 651, 1000),
+        (0x15, 0xc0, 651, 651, 1000),
+        (0x15, 0x80, 651, 652, 1000),
+        (0x15, 0x80, 651, 651, 5 * CD_READ_TIME),
+        (0x15, 0x80, 50000, 50000, 1000),
+    ] {
+        let mut cd = CdRom::new();
+        cd.mode = mode;
+        cd.last_command = command;
+        cd.read_lba = from;
+        cd.motor_on = true;
+        let (m, s, f) = lba_to_msf(to);
+        cd.setloc_msf = (bin_to_bcd(m), bin_to_bcd(s), bin_to_bcd(f));
+        cd.paused_data_at = Some(10);
+        cd.scheduling_cycle = age + 10;
+        cd.cmd_seek();
+        let extra = cd.pending[0].followup.as_ref().unwrap().delay;
+        assert_eq!(extra, seek_cycles(from.abs_diff(to)));
+    }
+}

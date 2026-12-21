@@ -314,6 +314,10 @@ pub struct CdRom {
     /// second response comes much later and does not gate it. 0 when none.
     #[serde(default)]
     pause_reading_until: u64,
+    /// A recent 2x data Pause can still cost rotations on a logical seek
+    /// after the status bit clears, including across an idle second Pause.
+    #[serde(default)]
+    paused_data_at: Option<u64>,
     /// Sectors delivered since the last ReadN/ReadS began. A Pause out of a
     /// read takes longer the more of the read has gone by
     /// ([`pause_from_read_cycles`]).
@@ -628,6 +632,7 @@ impl CdRom {
             motor_on: false,
             spindown_until: None,
             pause_reading_until: 0,
+            paused_data_at: None,
             sectors_since_read: 0,
             read_began_far: false,
             head_on_audio: false,
@@ -1084,6 +1089,7 @@ impl CdRom {
     /// motor stops, any in-flight read is cancelled, and the next
     /// `GetID` returns the no-disc response again.
     pub fn insert_disc(&mut self, disc: Option<Disc>) {
+        self.paused_data_at = None;
         self.disc = disc;
         self.cdda_sector = None;
         self.disc_present = self.disc.is_some();
@@ -1315,6 +1321,7 @@ impl CdRom {
     fn queue_command(&mut self, command: u8, now: u64) {
         self.commands_dispatched += 1;
         self.update_spindown(now);
+        let previous = self.last_command;
         self.last_command = command;
         if (command as usize) < self.command_hist.len() {
             self.command_hist[command as usize] += 1;
@@ -1340,7 +1347,20 @@ impl CdRom {
         // million without one). Only GetStat was sent on the console; the
         // controller holds one pending response, so any command is taken to
         // do the same.
-        self.drop_pending_command_irq(0x09, IrqType::Complete);
+        // GetStat, SetLoc, Pause and SetMode can intervene without moving
+        // the head. A logical seek consumes this history in cmd_seek.
+        if !matches!(command, 0x01 | 0x02 | 0x09 | 0x0e | 0x15) {
+            self.paused_data_at = None;
+        }
+        let interrupted_pause = self.drop_pending_command_irq(0x09, IrqType::Complete);
+        // Once stopped, keep the previous read length only for an immediate
+        // Pause (completed) -> SetLoc -> ReadN. A replaced INT2 or any
+        // intervening command invalidates that timing sample.
+        if !self.reading
+            && (interrupted_pause || !matches!((previous, command), (0x09, 0x02) | (0x02, 0x06)))
+        {
+            self.sectors_since_read = 0;
+        }
         // Stash the issue-time cycle so each `schedule_*_response`
         // call below resolves its absolute deadline against the
         // right anchor, without threading `now` through every
@@ -1839,6 +1859,12 @@ impl CdRom {
     }
 
     fn cmd_pause(&mut self) {
+        if crate::env_flag!("PSOXIDE_TRACE_CD_START") {
+            eprintln!(
+                "[cd-pause] cycle={} reading={} next={} sectors={}",
+                self.scheduling_cycle, self.reading, self.read_lba, self.sectors_since_read
+            );
+        }
         let was_motor_on = self.motor_on;
         let was_reading = self.reading;
         let ack_extra = if self.disc_present && !self.cmd_issued_during_cdda {
@@ -1891,6 +1917,8 @@ impl CdRom {
             // Out of a read the drive reports reading for a few milliseconds
             // more, then the second response comes whole sector periods
             // later (see `pause_from_read_cycles`).
+            self.paused_data_at = (self.mode == 0x80 && self.sectors_since_read != 0)
+                .then_some(self.scheduling_cycle);
             self.pause_reading_until = self
                 .scheduling_cycle
                 .saturating_add(PAUSE_READING_STATUS_CYCLES);
@@ -2053,9 +2081,37 @@ impl CdRom {
             let (m, s, f) = self.setloc_msf;
             msf_to_lba(m, s, f)
         };
+        let distance = target_lba.abs_diff(self.read_lba);
+        // HWTEST 3.1 E87: 22 contiguous seek-first restarts on the inner
+        // disc. Median 2275 HBlanks to first data vs 577 with ordinary
+        // travel. Account for the residual here, leaving the ReadN pipeline
+        // and sector cadence alone. The split before ReadN is estimated.
+        let recent_pause = self
+            .paused_data_at
+            .take()
+            .and_then(|at| self.scheduling_cycle.checked_sub(at))
+            .is_some_and(|elapsed| elapsed <= 8 * (CD_READ_TIME / 2));
+        let extra = if recent_pause
+            && self.last_command == 0x15
+            && self.mode == 0x80
+            && !self.limit_fast_data()
+            && distance == 0
+            && target_lba < 16_384
+        {
+            EXPLICIT_RESTART_EXTRA
+        } else {
+            0
+        };
         let delay = self
-            .seek_travel_cycles(target_lba.abs_diff(self.read_lba))
+            .seek_travel_cycles(distance)
+            .saturating_add(extra)
             .saturating_add(self.data_head_penalty());
+        if crate::env_flag!("PSOXIDE_TRACE_CD_START") {
+            eprintln!(
+                "[cd-seek] cycle={} cmd={:02x} from={} to={target_lba} mode={:02x} delay={delay}",
+                self.scheduling_cycle, self.last_command, self.read_lba, self.mode
+            );
+        }
         self.work.seeks = self.work.seeks.saturating_add(1);
         // The drive confirms a logical seek by reading the target's
         // header; until then GetlocL has nothing to report.
@@ -2080,6 +2136,33 @@ impl CdRom {
         self.seek_done = true;
     }
 
+    /// Immediate Pause -> SetLoc -> ReadN handoff. The next sector's
+    /// rotational phase depends on the preceding Pause, including INT2.
+    fn resumed_read_delay(&self) -> Option<u64> {
+        if self.pause_reading_until == 0
+            || self.sectors_since_read == 0
+            || self.mode != 0x80
+            || self.limit_fast_data()
+            || !self.setloc_pending
+        {
+            return None;
+        }
+        let (m, s, f) = self.setloc_msf;
+        let target = msf_to_lba(m, s, f);
+        // Recover the issue cycle from the saved Pause state.
+        let start = self
+            .pause_reading_until
+            .checked_sub(PAUSE_READING_STATUS_CYCLES)?;
+        let elapsed = self.scheduling_cycle.checked_sub(start)?;
+        let period = self.sector_read_cycles();
+        let done = PAUSE_ACK_CYCLES
+            + pause_from_read_cycles(period, self.sectors_since_read, self.read_began_far);
+        let gap = elapsed.checked_sub(done)?;
+        let budget = resumed_read_budget(self.read_lba, target, gap)?;
+        // DataReady is chained from the ReadN ACK.
+        budget.checked_sub(elapsed + self.first_response_delay())
+    }
+
     fn cmd_read(&mut self) {
         if !self.disc_present {
             // No disc: two-phase response like the other error-returning
@@ -2094,6 +2177,8 @@ impl CdRom {
             return;
         }
         self.cancel_pending_data_ready_events();
+        let resumed = self.resumed_read_delay();
+        let previous_lba = self.read_lba;
         self.pause_reading_until = 0;
         self.sectors_since_read = 0;
         self.read_began_far = false;
@@ -2140,11 +2225,15 @@ impl CdRom {
         // from the command write. Chaining it off the ACK anchors the first
         // DataReady deadline on the actual ACK cycle; anchoring on the write
         // lands the first sector ~0x800 cycles early (gate-pinned).
-        self.chain_followup(
-            IrqType::DataReady,
-            vec![self.stat_byte()],
-            self.initial_sector_read_cycles().saturating_add(travel),
-        );
+        let delay =
+            resumed.unwrap_or_else(|| self.initial_sector_read_cycles().saturating_add(travel));
+        if crate::env_flag!("PSOXIDE_TRACE_CD_START") {
+            eprintln!(
+                "[cd-start] cycle={} from={previous_lba} to={} mode={:02x} resumed={} ack_to_ready={delay} cmd={:02x}",
+                self.scheduling_cycle, self.read_lba, self.mode, resumed.is_some(), self.last_command
+            );
+        }
+        self.chain_followup(IrqType::DataReady, vec![self.stat_byte()], delay);
     }
 
     fn schedule_sector_event_at(&mut self, base_cycle: u64, delay: u64) {

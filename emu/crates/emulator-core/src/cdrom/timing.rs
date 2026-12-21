@@ -317,6 +317,45 @@ pub(super) fn seek_cycles(lba_diff: u32) -> u64 {
     310 * MS + 700 * MS * (diff - 512) / MAX_SLED_LBA
 }
 
+/// Pause issue to DataReady for a bare 2x SetLoc + ReadN. HWTEST 3.0
+/// 4F28, paired reads (D80..DC7) and House. See the silicon notes for
+/// the scope of the measurements and the limits of this approximation.
+pub(super) fn resumed_read_budget(next: u32, target: u32, gap: u64) -> Option<u64> {
+    const PERIOD: u64 = CD_READ_TIME / 2;
+    // At the inner radius, missed windows recur ~1040 HBlanks apart,
+    // about 9.9 sector times. Resolve angular position to a sector.
+    const TURN: u64 = PERIOD * 99 / 10;
+    const SLOTS: i64 = 10;
+    let distance = target.abs_diff(next);
+    if next >= 1024 || target >= 1024 {
+        // Keep the v2.28 contiguous model beyond the swept region.
+        return (distance == 0 && gap < PERIOD).then_some(11 * PERIOD);
+    }
+    if distance == 0 {
+        // Gap includes SetLoc. The short and long sweeps both miss a
+        // turn after 2.5 and 5 periods of software delay. The exact
+        // cutoff between 1 and 2.5 periods remains approximate.
+        return if gap < PERIOD * 3 / 2 {
+            Some(PERIOD + TURN)
+        } else if gap < PERIOD * 11 / 2 {
+            Some(PERIOD + 2 * TURN)
+        } else {
+            None
+        };
+    }
+    if gap >= PERIOD || distance > 320 {
+        return None;
+    }
+    // The first eligible angular slot depends on direction. Use the
+    // existing seek curve at 2x, rounded to sectors, as an approximate
+    // minimum total time. Travel overlaps the turn instead of adding a
+    // separate explicit SeekL and initial-sector delay.
+    let slot = (i64::from(target) - i64::from(next)).rem_euclid(SLOTS) as u64;
+    let earliest = (seek_cycles(distance) + PERIOD) / (2 * PERIOD);
+    let extra = u64::from(11 + slot < earliest);
+    Some(PERIOD + TURN * (1 + extra) + slot * TURN / SLOTS as u64)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -349,3 +388,7 @@ mod tests {
         assert!(seek_cycles(290_000) > 500 * MS);
     }
 }
+
+/// E87 F0E..F3A, median residual in NTSC HBlanks for a contiguous
+/// double-speed logical seek following an acknowledged data Pause.
+pub(super) const EXPLICIT_RESTART_EXTRA: u64 = 1698 * MASTER_CLOCK / (60 * 263);
