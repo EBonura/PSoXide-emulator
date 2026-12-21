@@ -4492,7 +4492,10 @@ fn add_demo_discs_beside_the_program(games: &mut Vec<MenuLibraryItem>) {
 /// tape storage.
 fn retail_game_items(retail: &[&LibraryEntry], game_root: &Path) -> Vec<MenuLibraryItem> {
     use psoxide_settings::game_group::{group_games, FoundFile};
-    let found: Vec<FoundFile> = retail
+    // The scanner omits BINs owned by a CUE. The grouper needs to see
+    // existing tracks to validate each sheet, but they are never menu entries.
+    let mut tracks = std::collections::BTreeSet::new();
+    let mut found: Vec<FoundFile> = retail
         .iter()
         .map(|e| {
             let path = group_path(&e.path);
@@ -4500,7 +4503,13 @@ fn retail_game_items(retail: &[&LibraryEntry], game_root: &Path) -> Vec<MenuLibr
                 let refs = psoxide_settings::library::cue_referenced_files(&e.path)
                     .unwrap_or_default()
                     .iter()
-                    .map(|p| group_path(p))
+                    .map(|p| {
+                        let track = group_path(p);
+                        if p.is_file() {
+                            tracks.insert(track.clone());
+                        }
+                        track
+                    })
                     .collect();
                 FoundFile::sheet(path, refs)
             } else {
@@ -4508,6 +4517,7 @@ fn retail_game_items(retail: &[&LibraryEntry], game_root: &Path) -> Vec<MenuLibr
             }
         })
         .collect();
+    found.extend(tracks.into_iter().map(FoundFile::plain));
     let by_path: std::collections::HashMap<String, &LibraryEntry> = retail
         .iter()
         .map(|e| (group_path(&e.path).to_ascii_lowercase(), *e))
