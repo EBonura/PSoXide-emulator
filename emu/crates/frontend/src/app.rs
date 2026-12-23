@@ -467,6 +467,10 @@ pub struct AppState {
     /// booted on the HLE kernel gets its own card copy here (see
     /// [`hle_memcard_port1_path`]). `None` when no card is attached.
     memcard_port1_path: Option<PathBuf>,
+    /// Writes the game had started on port 1's card when last looked at, and the seconds until
+    /// they go to its file. See [`AppState::save_settled_memcard`].
+    memcard_writes: u32,
+    memcard_save_in: Option<f32>,
     /// Short-lived status line -- shows "Launched <title>",
     /// "Scan complete: 54 games", etc. Displayed beneath the
     /// library panel; cleared after a few frames.
@@ -726,6 +730,8 @@ impl AppState {
             #[cfg(not(target_arch = "wasm32"))]
             bundled_game: None,
             memcard_port1_path: None,
+            memcard_writes: 0,
+            memcard_save_in: None,
             status_message: None,
             audio_volume: 1.0,
             audio_muted: false,
@@ -4232,8 +4238,7 @@ impl AppState {
     /// Flush any dirty memory-card state on port 1 back to the file it
     /// was loaded from (`<config>/games/<id>/memcard-1.mcd`). A no-op when no
     /// card is attached or when no writes have landed since load.
-    /// Called from the shell's exit path and periodically during
-    /// run so a hard crash doesn't lose save progress.
+    /// Called from the shell's exit path and by [`AppState::save_settled_memcard`].
     pub fn flush_memcard_port1(&mut self) -> Result<(), String> {
         // Only ever the file the card was loaded from at launch.
         let Some(path) = self.memcard_port1_path.clone() else {
@@ -4243,11 +4248,7 @@ impl AppState {
             return Ok(());
         };
         if let Some(bytes) = bus.memcard_port1_snapshot() {
-            if let Some(dir) = path.parent() {
-                std::fs::create_dir_all(dir)
-                    .map_err(|e| format!("save memcard {}: {e}", dir.display()))?;
-            }
-            std::fs::write(&path, &bytes)
+            psoxide_settings::slots::write_slot_file(&path, &bytes)
                 .map_err(|e| format!("save memcard {}: {e}", path.display()))?;
             eprintln!(
                 "[frontend] persisted port-1 memcard → {} ({} bytes)",
@@ -4256,6 +4257,32 @@ impl AppState {
             );
         }
         Ok(())
+    }
+
+    /// Write port 1's card to its file once the game has stopped writing to it for a second, so
+    /// a crash or a power cut costs no saved progress. Called once per frame with the frame's
+    /// dt. The pause keeps a save of several sectors whole, and never marks the card clean
+    /// while it still has to answer a write.
+    pub fn save_settled_memcard(&mut self, dt: f32) {
+        const WRITE: usize = 0x57;
+        let writes = self
+            .bus
+            .as_ref()
+            .and_then(|bus| bus.port1_memcard_command_histogram())
+            .map_or(0, |commands| commands[WRITE]);
+        if writes != self.memcard_writes {
+            self.memcard_writes = writes;
+            self.memcard_save_in = Some(1.0);
+        } else if let Some(left) = self.memcard_save_in.as_mut() {
+            *left -= dt;
+            if *left <= 0.0 {
+                self.memcard_save_in = None;
+                if let Err(e) = self.flush_memcard_port1() {
+                    eprintln!("[frontend] {e}");
+                    self.status_message_set("Couldn't write the memory card to disk");
+                }
+            }
+        }
     }
 
     /// Decay the short-lived status message. Called once per frame
@@ -6308,6 +6335,29 @@ mod tests {
         state.launch_entry(&entry).unwrap();
         assert_eq!(std::fs::read(&backup).unwrap(), old_bytes);
         assert_eq!(std::fs::read(&card).unwrap(), saved);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// What a game saves reaches the file while it runs, once it has stopped writing.
+    #[test]
+    fn a_save_reaches_the_disk_without_quitting() {
+        let root = frontend_test_temp_dir("settled-card");
+        let bin = root.join("game.bin");
+        std::fs::write(&bin, bootable_test_bin()).unwrap();
+        let mut state = AppState::with_config_dir(Some(root.join("config")));
+        state.launch_entry(&disc_entry(&bin)).unwrap();
+        let card = state.memcard_port1_path.clone().unwrap();
+        let first = |card: &Path| std::fs::read(card).ok().map(|bytes| bytes[0]);
+
+        write_card_frame0(state.bus.as_mut().unwrap(), 0xc3);
+        state.save_settled_memcard(0.6);
+        state.save_settled_memcard(0.6);
+        write_card_frame0(state.bus.as_mut().unwrap(), 0xc4);
+        state.save_settled_memcard(0.6);
+        state.save_settled_memcard(0.6);
+        assert_eq!(first(&card), None, "it is still writing");
+        state.save_settled_memcard(0.6);
+        assert_eq!(first(&card), Some(0xc4));
         let _ = std::fs::remove_dir_all(&root);
     }
 

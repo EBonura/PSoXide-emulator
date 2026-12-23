@@ -34,6 +34,7 @@ pub fn draw_layout(
 ) {
     state.guest_stats.note_host_frame(f64::from(dt));
     state.tick_status(dt);
+    state.save_settled_memcard(dt);
     let recording_input = state.input_recording_status().0;
     state.menu.sync_input_recording_label(recording_input);
     state.menu.set_game_loaded(state.bus.is_some());
